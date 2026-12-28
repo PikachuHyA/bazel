@@ -17,6 +17,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.analysis.platform.PlatformInfo;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
+import com.google.devtools.build.lib.collect.nestedset.NestedSetBuilder;
+import com.google.devtools.build.lib.collect.nestedset.Order;
 import java.util.Collection;
 import javax.annotation.Nullable;
 
@@ -224,6 +226,19 @@ public interface ActionAnalysisMetadata {
    * previous build).
    */
   NestedSet<Artifact> getMandatoryInputs();
+
+  /**
+   * Returns the dynamic inputs for this action, or an empty set if there are none.
+   *
+   * <p>Dynamic inputs are inputs that are discovered at build time (e.g., C++20 module .pcm files)
+   * rather than at analysis time. These inputs are tracked separately via {@code dynamicInputDigest}
+   * for rebuild query decisions.
+   *
+   * <p>The default implementation returns an empty set.
+   */
+  default NestedSet<Artifact> getDynamicInputs() {
+    return NestedSetBuilder.emptySet(Order.STABLE_ORDER);
+  }
 
   /**
    * Returns a String to String map containing the execution properties of this action.

@@ -82,15 +82,40 @@ public interface ActionCache {
   final class Entry {
     /** Unique instance standing for a corrupted cache entry. */
     public static final ActionCache.Entry CORRUPTED =
-        new Entry(null, null, ImmutableMap.of(), ImmutableMap.of(), ImmutableList.of());
+        new Entry(
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            ImmutableMap.of(),
+            ImmutableMap.of(),
+            ImmutableList.of());
 
     // Digest of all relevant properties of the action for cache invalidation purposes.
     // Null if the entry is corrupted.
     @Nullable private final byte[] digest;
 
+    // Digest of mandatory inputs for actions that split mandatory/discovered cache checking.
+    @Nullable private final byte[] mandatoryInputsDigest;
+
+    // Digest of dynamic inputs (e.g., C++20 Module .pcm files) for rebuild query decisions.
+    // Null if the action does not have dynamic inputs.
+    @Nullable private final byte[] dynamicInputDigest;
+
     // List of input paths discovered by the action.
     // Null if the action does not discover inputs.
     @Nullable private final ImmutableList<String> discoveredInputPaths;
+
+    @Nullable private final ImmutableList<String> dynamicInputPaths;
+
+    // Per-dynamic-input content digests (lowercase hex), index-aligned with
+    // dynamicInputPaths. Records the state of each dynamic input at the time the
+    // aggregate dynamicInputDigest was (re)established, i.e. when the rebuild query
+    // snapshot was last produced or SKIPped. Used to compute the unchanged-module
+    // list passed to the compiler. Deliberately excluded from the cache key digest.
+    @Nullable private final ImmutableList<String> dynamicInputDigests;
 
     // Output metadata.
     // Only present when building without the bytes, and even then, only for remotely stored files.
@@ -100,12 +125,20 @@ public interface ActionCache {
 
     Entry(
         @Nullable byte[] digest,
+        @Nullable byte[] mandatoryInputsDigest,
+        @Nullable byte[] dynamicInputDigest,
         @Nullable ImmutableList<String> discoveredInputPaths,
+        @Nullable ImmutableList<String> dynamicInputPaths,
+        @Nullable ImmutableList<String> dynamicInputDigests,
         ImmutableMap<String, FileArtifactValue> outputFileMetadata,
         ImmutableMap<String, SerializableTreeArtifactValue> outputTreeMetadata,
         ImmutableList<String> proxyOutputs) {
       this.digest = digest;
+      this.mandatoryInputsDigest = mandatoryInputsDigest;
+      this.dynamicInputDigest = dynamicInputDigest;
       this.discoveredInputPaths = discoveredInputPaths;
+      this.dynamicInputPaths = dynamicInputPaths;
+      this.dynamicInputDigests = dynamicInputDigests;
       this.outputFileMetadata = outputFileMetadata;
       this.outputTreeMetadata = outputTreeMetadata;
       this.proxyOutputs = proxyOutputs;
@@ -138,6 +171,38 @@ public interface ActionCache {
     public ImmutableList<String> getDiscoveredInputPaths() {
       checkState(!isCorrupted());
       return discoveredInputPaths;
+    }
+
+    @Nullable
+    public ImmutableList<String> getDynamicInputPaths() {
+      checkState(!isCorrupted());
+      return dynamicInputPaths;
+    }
+
+    /**
+     * Returns the per-dynamic-input content digests (lowercase hex), index-aligned with
+     * {@link #getDynamicInputPaths()}, or null if not stored. An empty string means the
+     * digest was unknown when the entry was written.
+     */
+    @Nullable
+    public ImmutableList<String> getDynamicInputDigests() {
+      checkState(!isCorrupted());
+      return dynamicInputDigests;
+    }
+
+
+    /** Returns the digest of mandatory inputs, or null if not stored. */
+    @Nullable
+    public byte[] getMandatoryInputsDigest() {
+      checkState(!isCorrupted());
+      return mandatoryInputsDigest;
+    }
+
+    /** Returns the digest of dynamic inputs (e.g., C++20 Module .pcm files), or null if not stored. */
+    @Nullable
+    public byte[] getDynamicInputDigest() {
+      checkState(!isCorrupted());
+      return dynamicInputDigest;
     }
 
     /** Gets the metadata of an output file. */
@@ -182,11 +247,36 @@ public interface ActionCache {
           || !proxyOutputs.isEmpty();
     }
 
+    /**
+     * Creates a copy of this entry with the given dynamic input digest.
+     *
+     * <p>Used by the rebuild query logic to persist the updated dynamic input digest after a
+     * rebuild query SKIP decision, so that subsequent builds can get a true cache hit.
+     */
+    public Entry withDynamicInputState(
+        @Nullable byte[] dynamicInputDigest,
+        ImmutableList<String> dynamicInputPaths,
+        @Nullable ImmutableList<String> dynamicInputDigests) {
+      checkState(!isCorrupted());
+      return new Entry(
+          digest,
+          mandatoryInputsDigest,
+          dynamicInputDigest,
+          discoveredInputPaths,
+          dynamicInputPaths,
+          dynamicInputDigests,
+          outputFileMetadata,
+          outputTreeMetadata,
+          proxyOutputs);
+    }
+
     @Override
     public String toString() {
       return MoreObjects.toStringHelper(this)
           .add("digest", digest)
           .add("discoveredInputPaths", discoveredInputPaths)
+          .add("mandatoryInputsDigest", mandatoryInputsDigest)
+          .add("dynamicInputDigest", dynamicInputDigest)
           .add("outputFileMetadata", outputFileMetadata)
           .add("outputTreeMetadata", outputTreeMetadata)
           .add("proxyOutputs", proxyOutputs)
@@ -204,6 +294,12 @@ public interface ActionCache {
         for (String path : ImmutableList.sortedCopyOf(discoveredInputPaths)) {
           out.format("    %s\n", path);
         }
+      }
+      if (mandatoryInputsDigest != null) {
+        out.format("  mandatoryInputsDigest = %s\n", formatDigest(mandatoryInputsDigest));
+      }
+      if (dynamicInputDigest != null) {
+        out.format("  dynamicInputDigest = %s\n", formatDigest(dynamicInputDigest));
       }
 
       if (!outputFileMetadata.isEmpty()) {
@@ -276,6 +372,10 @@ public interface ActionCache {
       // Discovered inputs.
       // Null if the action does not discover inputs.
       @Nullable private final ImmutableList.Builder<String> discoveredInputPaths;
+      @Nullable private final ImmutableList.Builder<String> dynamicInputPaths;
+      @Nullable private final ImmutableList.Builder<String> dynamicInputDigests;
+      @Nullable private byte[] mandatoryInputsDigest;
+      @Nullable private byte[] dynamicInputDigest;
 
       private final ImmutableMap.Builder<String, FileArtifactValue> outputFileMetadata =
           ImmutableMap.builder();
@@ -306,8 +406,24 @@ public interface ActionCache {
         this.clientEnv = clientEnv;
         this.actionExecutionSalt = actionExecutionSalt;
         this.discoveredInputPaths = discoversInputs ? ImmutableList.builder() : null;
+        this.dynamicInputPaths = discoversInputs ? ImmutableList.builder() : null;
+        this.dynamicInputDigests = discoversInputs ? ImmutableList.builder() : null;
         this.outputPermissions = outputPermissions;
         this.useArchivedTreeArtifacts = useArchivedTreeArtifacts;
+      }
+
+      /** Sets the digest of mandatory inputs for split mandatory/discovered cache checking. */
+      @CanIgnoreReturnValue
+      public Builder setMandatoryInputsDigest(@Nullable byte[] mandatoryInputsDigest) {
+        this.mandatoryInputsDigest = mandatoryInputsDigest;
+        return this;
+      }
+
+      /** Sets the digest of dynamic inputs (e.g., C++20 Module .pcm files) for rebuild query decisions. */
+      @CanIgnoreReturnValue
+      public Builder setDynamicInputDigest(@Nullable byte[] dynamicInputDigest) {
+        this.dynamicInputDigest = dynamicInputDigest;
+        return this;
       }
 
       /** Adds metadata of an input file. */
@@ -325,7 +441,17 @@ public interface ActionCache {
         if (discoveredInputPaths != null && saveExecPath) {
           discoveredInputPaths.add(execPath);
         }
-        metadataMap.put(execPath, metadata);
+        if (mandatoryInputsDigest == null || saveExecPath) {
+          metadataMap.put(execPath, metadata);
+        }
+        return this;
+      }
+
+      @CanIgnoreReturnValue
+      public Builder addDynamicInputFile(Artifact artifact, @Nullable byte[] digest) {
+        dynamicInputPaths.add(artifact.getExecPathString());
+        dynamicInputDigests.add(
+            digest != null ? BaseEncoding.base16().lowerCase().encode(digest) : "");
         return this;
       }
 
@@ -386,12 +512,17 @@ public interface ActionCache {
             computeDigest(
                 actionKey,
                 discoveredInputPaths != null,
+                mandatoryInputsDigest,
                 metadataMap,
                 clientEnv,
                 actionExecutionSalt,
                 outputPermissions,
                 useArchivedTreeArtifacts),
+            mandatoryInputsDigest,
+            dynamicInputDigest,
             discoveredInputPaths != null ? discoveredInputPaths.build() : null,
+            dynamicInputPaths != null ? dynamicInputPaths.build() : null,
+            dynamicInputDigests != null ? dynamicInputDigests.build() : null,
             outputFileMetadata.buildOrThrow(),
             outputTreeMetadata.buildOrThrow(),
             proxyOutputs.build());
@@ -400,6 +531,7 @@ public interface ActionCache {
       private static byte[] computeDigest(
           String actionKey,
           boolean discoversInputs,
+          @Nullable byte[] mandatoryInputsDigest,
           Map<String, FileArtifactValue> metadataMap,
           Map<String, String> clientEnv,
           String actionExecutionSalt,
@@ -408,6 +540,9 @@ public interface ActionCache {
         Fingerprint fp = new Fingerprint();
         fp.addString(actionKey);
         fp.addBoolean(discoversInputs);
+        if (mandatoryInputsDigest != null) {
+          fp.addBytes(mandatoryInputsDigest);
+        }
         fp.addBytes(MetadataDigestUtils.fromMetadata(metadataMap));
         fp.addBytes(computeMapDigest(clientEnv));
         fp.addString(actionExecutionSalt);

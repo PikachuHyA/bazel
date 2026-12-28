@@ -54,6 +54,7 @@ public final class CppCompileActionBuilder implements StarlarkValue {
   private Artifact outputFile;
   private Artifact modmapFile;
   private Artifact modmapInputFile;
+  @Nullable private Artifact snapshotFile;
   private NestedSet<Artifact> moduleFiles;
   private Artifact dwoFile;
   private Artifact ltoIndexingFile;
@@ -137,6 +138,7 @@ public final class CppCompileActionBuilder implements StarlarkValue {
     this.moduleFiles = other.moduleFiles;
     this.modmapFile = other.modmapFile;
     this.modmapInputFile = other.modmapInputFile;
+    this.snapshotFile = other.snapshotFile;
   }
 
   @CanIgnoreReturnValue
@@ -331,7 +333,8 @@ public final class CppCompileActionBuilder implements StarlarkValue {
         ccToolchain.getGrepIncludes(),
         additionalOutputs,
         moduleFiles,
-        modmapInputFile);
+        modmapInputFile,
+        snapshotFile);
   }
 
   private ImmutableList<Artifact> getBuiltinIncludeFiles() throws EvalException {
@@ -611,6 +614,12 @@ public final class CppCompileActionBuilder implements StarlarkValue {
   @CanIgnoreReturnValue
   public CppCompileActionBuilder setModmapInputFile(Artifact modmapInputFile) {
     this.modmapInputFile = modmapInputFile;
+    return this;
+  }
+
+  @CanIgnoreReturnValue
+  public CppCompileActionBuilder setSnapshotFile(@Nullable Artifact snapshotFile) {
+    this.snapshotFile = snapshotFile;
     return this;
   }
 

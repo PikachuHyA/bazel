@@ -29,6 +29,7 @@ import com.google.devtools.build.lib.actions.Artifact.SpecialArtifact;
 import com.google.devtools.build.lib.actions.Artifact.TreeFileArtifact;
 import com.google.devtools.build.lib.actions.cache.ActionCache;
 import com.google.devtools.build.lib.actions.cache.ActionCache.Entry.SerializableTreeArtifactValue;
+import com.google.devtools.build.lib.actions.cache.MetadataDigestUtils;
 import com.google.devtools.build.lib.actions.cache.OutputMetadataStore;
 import com.google.devtools.build.lib.actions.cache.Protos.ActionCacheStatistics.MissReason;
 import com.google.devtools.build.lib.collect.nestedset.NestedSet;
@@ -112,7 +113,10 @@ public class ActionCacheChecker {
     this.cacheConfig =
         cacheConfig != null
             ? cacheConfig
-            : CacheConfig.builder().setEnabled(true).setStoreOutputMetadata(false).build();
+            : CacheConfig.builder()
+                .setEnabled(true)
+                .setStoreOutputMetadata(false)
+                .build();
     if (this.cacheConfig.enabled()) {
       this.actionCache = Preconditions.checkNotNull(actionCache);
     } else {
@@ -144,6 +148,15 @@ public class ActionCacheChecker {
   public void removeCacheEntry(Action action) {
     checkState(enabled(), "Action cache disabled");
     ActionCacheUtils.removeCacheEntry(actionCache, action);
+  }
+
+  /**
+   * Reports a cache hit for the given action. Used for deferred hit reporting
+   * when rebuild query actions need to verify dynamicInputDigest before confirming the hit.
+   */
+  public void accountCacheHit() {
+    checkState(enabled(), "Action cache disabled");
+    actionCache.accountHit();
   }
 
   @Nullable
@@ -179,6 +192,7 @@ public class ActionCacheChecker {
    * @param actionInputs the action inputs; usually action.getInputs(), but might be a previously
    *     cached set of discovered inputs for actions that discover them.
    * @param outputMetadataStore metadata provider for action outputs.
+   * @param mandatoryInputsDigest the digest of mandatory inputs for split cache checking, or null.
    * @param cachedOutputMetadata cached metadata that should be used instead of {@code
    *     outputMetadataStore}.
    * @param outputChecker used to check whether remote metadata should be trusted.
@@ -195,6 +209,7 @@ public class ActionCacheChecker {
       NestedSet<Artifact> actionInputs,
       InputMetadataProvider inputMetadataProvider,
       OutputMetadataStore outputMetadataStore,
+      @Nullable byte[] mandatoryInputsDigest,
       @Nullable CachedOutputMetadata cachedOutputMetadata,
       @Nullable OutputChecker outputChecker,
       ImmutableMap<String, String> effectiveEnvironment,
@@ -210,6 +225,9 @@ public class ActionCacheChecker {
             actionExecutionSalt,
             outputPermissions,
             useArchivedTreeArtifacts);
+    if (mandatoryInputsDigest != null) {
+      builder.setMandatoryInputsDigest(mandatoryInputsDigest);
+    }
 
     for (Artifact artifact : action.getOutputs()) {
       if (artifact.isTreeArtifact()) {
@@ -236,10 +254,16 @@ public class ActionCacheChecker {
         }
       }
     }
+    ImmutableSet<Artifact> mandatoryInputs =
+        mandatoryInputsDigest != null ? action.getMandatoryInputs().toSet() : ImmutableSet.of();
     for (Artifact artifact : actionInputs.toList()) {
-      FileArtifactValue inputMetadata = getInputMetadataMaybe(inputMetadataProvider, artifact);
-      builder.addInputFile(artifact, inputMetadata);
+      FileArtifactValue inputMetadata = MandatoryInputsDigestUtils.getInputMetadataMaybe(inputMetadataProvider, artifact);
+      builder.addInputFile(
+          artifact,
+          inputMetadata,
+          /* saveExecPath= */ mandatoryInputsDigest != null && !mandatoryInputs.contains(artifact));
     }
+    // Compare main digest (excludes dynamic inputs)
     return Arrays.equals(entry.getDigest(), builder.build().getDigest());
   }
 
@@ -452,6 +476,7 @@ public class ActionCacheChecker {
   public Token getTokenIfNeedToExecute(
       Action action,
       List<Artifact> resolvedCacheArtifacts,
+      @Nullable byte[] mandatoryInputsDigest,
       Map<String, String> clientEnv,
       OutputPermissions outputPermissions,
       EventHandler handler,
@@ -508,11 +533,20 @@ public class ActionCacheChecker {
         clientEnv,
         outputPermissions,
         actionExecutionSalt,
+        mandatoryInputsDigest,
         cachedOutputMetadata,
         outputChecker,
         useArchivedTreeArtifacts)) {
-      if (entry != null) {
+      // Don't remove cache entry for actions that support rebuild query.
+      // The rebuild query logic may decide to skip the rebuild, in which case
+      // we want to keep the cache entry for future builds.
+      if (entry != null && !action.supportsRebuildQuery()) {
         removeCacheEntry(action);
+      }
+      // For rebuild query actions, inject cached output metadata now.
+      // If rebuild query later decides to skip, the metadata is already available.
+      if (action.supportsRebuildQuery()) {
+        injectCachedOutputMetadata(cachedOutputMetadata, outputMetadataStore);
       }
       return token;
     }
@@ -522,12 +556,19 @@ public class ActionCacheChecker {
     }
 
     // Inject cached output metadata if we have an action cache hit.
+    injectCachedOutputMetadata(cachedOutputMetadata, outputMetadataStore);
+
+    return null;
+  }
+
+  /** Injects cached output metadata into the outputMetadataStore. */
+  private static void injectCachedOutputMetadata(
+      @Nullable CachedOutputMetadata cachedOutputMetadata,
+      OutputMetadataStore outputMetadataStore) {
     if (cachedOutputMetadata != null) {
       cachedOutputMetadata.fileMetadata.forEach(outputMetadataStore::injectFile);
       cachedOutputMetadata.treeMetadata.forEach(outputMetadataStore::injectTree);
     }
-
-    return null;
   }
 
   private boolean mustExecute(
@@ -541,6 +582,7 @@ public class ActionCacheChecker {
       Map<String, String> clientEnv,
       OutputPermissions outputPermissions,
       String actionExecutionSalt,
+      @Nullable byte[] mandatoryInputsDigest,
       @Nullable CachedOutputMetadata cachedOutputMetadata,
       @Nullable OutputChecker outputChecker,
       boolean useArchivedTreeArtifacts)
@@ -578,6 +620,7 @@ public class ActionCacheChecker {
         actionInputs,
         inputMetadataProvider,
         outputMetadataStore,
+        mandatoryInputsDigest,
         cachedOutputMetadata,
         outputChecker,
         effectiveEnvironment,
@@ -589,16 +632,12 @@ public class ActionCacheChecker {
       return true;
     }
 
-    actionCache.accountHit();
+    // For actions that support rebuild query, defer the cache hit reporting to ActionExecutionFunction.
+    // The main digest matched, but we still need to check dynamicInputDigest there.
+    if (!action.supportsRebuildQuery()) {
+      actionCache.accountHit();
+    }
     return false;
-  }
-
-  private static FileArtifactValue getInputMetadataOrConstant(
-      InputMetadataProvider inputMetadataProvider, Artifact artifact) throws IOException {
-    FileArtifactValue metadata = inputMetadataProvider.getInputMetadata(artifact);
-    return (metadata != null && artifact.isConstantMetadata())
-        ? FileArtifactValue.ConstantMetadataValue.INSTANCE
-        : metadata;
   }
 
   private static FileArtifactValue getOutputMetadataOrConstant(
@@ -608,19 +647,6 @@ public class ActionCacheChecker {
     return (metadata != null && artifact.isConstantMetadata())
         ? FileArtifactValue.ConstantMetadataValue.INSTANCE
         : metadata;
-  }
-
-  // TODO(ulfjack): It's unclear to me why we're ignoring all IOExceptions. In some cases, we want
-  // to trigger a re-execution, so we should catch the IOException explicitly there. In others, we
-  // should propagate the exception, because it is unexpected (e.g., bad file system state).
-  @Nullable
-  private static FileArtifactValue getInputMetadataMaybe(
-      InputMetadataProvider inputMetadataProvider, Artifact artifact) {
-    try {
-      return getInputMetadataOrConstant(inputMetadataProvider, artifact);
-    } catch (IOException e) {
-      return null;
-    }
   }
 
   // TODO(ulfjack): It's unclear to me why we're ignoring all IOExceptions. In some cases, we want
@@ -656,7 +682,9 @@ public class ActionCacheChecker {
       Map<String, String> clientEnv,
       OutputPermissions outputPermissions,
       String actionExecutionSalt,
-      boolean useArchivedTreeArtifacts)
+      boolean useArchivedTreeArtifacts,
+      @Nullable byte[] mandatoryInputsDigest,
+      @Nullable byte[] dynamicInputDigest)
       throws IOException, InterruptedException {
     checkState(cacheConfig.enabled(), "cache unexpectedly disabled, action: %s", action);
     Preconditions.checkArgument(token != null, "token unexpectedly null, action: %s", action);
@@ -678,12 +706,21 @@ public class ActionCacheChecker {
 
     var builder =
         new ActionCache.Entry.Builder(
-            actionKey,
-            action.discoversInputs(),
-            effectiveEnvironment,
-            actionExecutionSalt,
-            outputPermissions,
-            useArchivedTreeArtifacts);
+                actionKey,
+                action.discoversInputs(),
+                effectiveEnvironment,
+                actionExecutionSalt,
+                outputPermissions,
+                useArchivedTreeArtifacts);
+    if (mandatoryInputsDigest != null) {
+      builder.setMandatoryInputsDigest(mandatoryInputsDigest);
+    }
+
+    // Store dynamicInputDigest for actions with dynamic inputs.
+    // Reuse the pre-computed digest if available (computed in handleRebuildQuery).
+    if (dynamicInputDigest != null) {
+      builder.setDynamicInputDigest(dynamicInputDigest);
+    }
 
     for (Artifact output : action.getOutputs()) {
       // Remove old records from the cache if they used different key.
@@ -719,15 +756,110 @@ public class ActionCacheChecker {
     for (Artifact input : action.getInputs().toList()) {
       builder.addInputFile(
           input,
-          getInputMetadataMaybe(inputMetadataProvider, input),
+          MandatoryInputsDigestUtils.getInputMetadataMaybe(inputMetadataProvider, input),
           /* saveExecPath= */ !excludePathsFromActionCache.contains(input));
+    }
+    if (action.supportsRebuildQuery()) {
+      checkState(
+          action.discoversInputs(),
+          "Actions that support rebuild query must discover inputs: %s",
+          action);
+      for (Artifact input : action.getDynamicInputs().toList()) {
+        FileArtifactValue dynamicInputMetadata =
+            MandatoryInputsDigestUtils.getInputMetadataMaybe(inputMetadataProvider, input);
+        builder.addDynamicInputFile(
+            input, dynamicInputMetadata != null ? dynamicInputMetadata.getDigest() : null);
+      }
     }
 
     actionCache.put(key, builder.build());
   }
 
+  public boolean mandatoryInputsMatch(Action action, byte[] mandatoryInputsDigest) {
+    checkArgument(action.discoversInputs());
+    ActionCache.Entry entry = getCacheEntry(action);
+    return entry != null
+        && !entry.isCorrupted()
+        && entry.getMandatoryInputsDigest() != null
+        && Arrays.equals(entry.getMandatoryInputsDigest(), mandatoryInputsDigest);
+  }
+
+  /**
+   * Checks if the dynamic input digest matches the cached entry.
+   * Used to determine if only dynamic inputs (e.g., .pcm files) changed (for rebuild query).
+   */
+  public boolean dynamicInputDigestMatch(Action action, @Nullable byte[] dynamicInputDigest) {
+    ActionCache.Entry entry = getCacheEntry(action);
+    if (entry == null || entry.isCorrupted()) {
+      return false;
+    }
+    return Arrays.equals(entry.getDynamicInputDigest(), dynamicInputDigest);
+  }
+
+  public boolean useSplitMandatoryInputsActionCacheCheck(Action action) {
+    return action.usesSplitMandatoryInputsActionCacheCheck();
+  }
+
+  /**
+   * Updates the dynamic input digest of an existing cache entry for the given action.
+   *
+   * <p>Used after a rebuild query SKIP decision to persist the current dynamic input digest, so
+   * that subsequent builds get a true cache hit instead of re-running the rebuild query.
+   */
+  public void updateDynamicInputState(
+      Action action,
+      @Nullable byte[] dynamicInputDigest,
+      NestedSet<Artifact> dynamicInputs,
+      Map<String, String> dynamicInputDigestHex) {
+    checkState(enabled(), "Action cache disabled");
+    ActionCache.Entry entry = getCacheEntry(action);
+    if (entry == null || entry.isCorrupted()) {
+      return;
+    }
+    ImmutableList.Builder<String> dynamicInputPaths = ImmutableList.builder();
+    ImmutableList.Builder<String> dynamicInputDigests = ImmutableList.builder();
+    for (Artifact input : dynamicInputs.toList()) {
+      String execPath = input.getExecPathString();
+      dynamicInputPaths.add(execPath);
+      dynamicInputDigests.add(dynamicInputDigestHex.getOrDefault(execPath, ""));
+    }
+    String key = action.getPrimaryOutput().getExecPathString();
+    actionCache.put(
+        key,
+        entry.withDynamicInputState(
+            dynamicInputDigest, dynamicInputPaths.build(), dynamicInputDigests.build()));
+  }
+
+  /**
+   * Returns the baseline per-dynamic-input digests (exec path -> lowercase hex) stored with the
+   * cache entry for the given action, or null if no usable baseline exists.
+   *
+   * <p>The baseline records the content of each dynamic input (e.g., module .pcm files) at the
+   * time the rebuild query snapshot was last produced or refreshed after a SKIP. It is used to
+   * tell the compiler which modules are unchanged and can skip being re-queried.
+   */
   @Nullable
-  public List<Artifact> getCachedInputs(Action action, PackageRootResolver resolver)
+  public Map<String, String> getBaselineDynamicInputDigests(Action action) {
+    ActionCache.Entry entry = getCacheEntry(action);
+    if (entry == null || entry.isCorrupted()) {
+      return null;
+    }
+    ImmutableList<String> paths = entry.getDynamicInputPaths();
+    ImmutableList<String> digests = entry.getDynamicInputDigests();
+    if (paths == null || digests == null || paths.size() != digests.size()) {
+      return null;
+    }
+    Map<String, String> result = new HashMap<>();
+    for (int i = 0; i < paths.size(); i++) {
+      if (!digests.get(i).isEmpty()) {
+        result.put(paths.get(i), digests.get(i));
+      }
+    }
+    return result;
+  }
+
+  @Nullable
+  public List<Artifact> getCachedInputs(Action action, PackageRootResolver resolver, boolean isDynamicInput)
       throws PackageRootResolver.PackageRootException, InterruptedException {
     ActionCache.Entry entry = getCacheEntry(action);
     if (entry == null || entry.isCorrupted()) {
@@ -740,12 +872,16 @@ public class ActionCacheChecker {
     }
     List<PathFragment> inputExecPaths = new ArrayList<>();
     if (entry.discoversInputs()) {
-      for (String path : entry.getDiscoveredInputPaths()) {
-        PathFragment execPath = PathFragment.create(path);
+      ImmutableList<String> cachedInputPaths =
+          isDynamicInput ? entry.getDynamicInputPaths() : entry.getDiscoveredInputPaths();
+      if (cachedInputPaths != null) {
+        for (String path : cachedInputPaths) {
+          PathFragment execPath = PathFragment.create(path);
         // Code assumes that action has only 1-2 outputs and ArrayList.contains() will be most
         // efficient.
-        if (!outputs.contains(execPath)) {
-          inputExecPaths.add(execPath);
+          if (!outputs.contains(execPath)) {
+            inputExecPaths.add(execPath);
+          }
         }
       }
     }
@@ -799,6 +935,7 @@ public class ActionCacheChecker {
   public Token getTokenUnconditionallyAfterFailureToRecordActionCacheHit(
       Action action,
       List<Artifact> resolvedCacheArtifacts,
+      @Nullable byte[] mandatoryInputsDigest,
       Map<String, String> clientEnv,
       OutputPermissions outputPermissions,
       EventHandler handler,
@@ -814,6 +951,7 @@ public class ActionCacheChecker {
     return getTokenIfNeedToExecute(
         action,
         resolvedCacheArtifacts,
+        mandatoryInputsDigest,
         clientEnv,
         outputPermissions,
         handler,
@@ -874,6 +1012,11 @@ public class ActionCacheChecker {
 
     private Token(Action action) {
       this.cacheKey = action.getPrimaryOutput().getExecPathString();
+    }
+
+    /** Creates a new Token for the given action. Used to indicate execution is needed. */
+    public static Token createForAction(Action action) {
+      return new Token(action);
     }
   }
 

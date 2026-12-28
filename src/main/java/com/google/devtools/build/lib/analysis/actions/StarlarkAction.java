@@ -48,6 +48,7 @@ import com.google.devtools.build.lib.server.FailureDetails.FailureDetail;
 import com.google.devtools.build.lib.server.FailureDetails.StarlarkAction.Code;
 import com.google.devtools.build.lib.skyframe.serialization.VisibleForSerialization;
 import com.google.devtools.build.lib.skyframe.serialization.autocodec.AutoCodec;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
 import com.google.protobuf.ByteString;
 import java.io.BufferedReader;
@@ -335,6 +336,35 @@ public class StarlarkAction extends SpawnAction {
     @Override
     protected void setInputsDiscovered(boolean inputsDiscovered) {
       this.inputsDiscovered = inputsDiscovered;
+    }
+
+    @Override
+    public NestedSet<Artifact> getMandatoryInputs() {
+      return getInputs();
+    }
+
+    @Override
+    public boolean usesSplitMandatoryInputsActionCacheCheck() {
+      return shadowedAction
+          .map(Action::usesSplitMandatoryInputsActionCacheCheck)
+          .orElse(false);
+    }
+
+    @Override
+    public boolean supportsRebuildQuery() {
+      return shadowedAction.map(Action::supportsRebuildQuery).orElse(false);
+    }
+
+    @Override
+    public boolean runRebuildQuery(Path execRoot) {
+      return shadowedAction.map(action -> action.runRebuildQuery(execRoot)).orElse(true);
+    }
+
+    @Override
+    public boolean runRebuildQuery(Path execRoot, ImmutableSet<String> unchangedDynamicInputPaths) {
+      return shadowedAction
+          .map(action -> action.runRebuildQuery(execRoot, unchangedDynamicInputPaths))
+          .orElse(true);
     }
 
     @Override

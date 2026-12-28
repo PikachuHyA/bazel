@@ -27,6 +27,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Maps;
+import com.google.common.flogger.GoogleLogger;
+import com.google.gson.JsonParser;
 import com.google.devtools.build.lib.actions.AbstractAction;
 import com.google.devtools.build.lib.actions.ActionEnvironment;
 import com.google.devtools.build.lib.actions.ActionExecutionContext;
@@ -99,6 +101,7 @@ import com.google.protobuf.ByteString;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -108,6 +111,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 import net.starlark.java.eval.EvalException;
@@ -118,6 +122,11 @@ import net.starlark.java.eval.StarlarkList;
 @AutoCodec
 @ThreadCompatible
 public class CppCompileAction extends AbstractAction implements IncludeScannable, CommandAction {
+
+  private static final GoogleLogger logger = GoogleLogger.forEnclosingClass();
+
+  /** Timeout in seconds for the rebuild query process. */
+  private static final long REBUILD_QUERY_TIMEOUT_SECONDS = 60;
 
   private static final UUID GUID = UUID.fromString("97493805-894f-493a-be66-9a698f45c31d");
 
@@ -182,7 +191,7 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
    */
   private Set<DerivedArtifact> usedModules;
 
-  private ImmutableSet<Artifact> usedCpp20Modules;
+  private ImmutableSet<Artifact> usedCpp20Modules = ImmutableSet.of();
 
   private boolean inputsDiscovered = false;
 
@@ -211,6 +220,7 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
 
   private final NestedSet<Artifact> moduleFiles;
   private final Artifact modmapInputFile;
+  @Nullable private final Artifact snapshotFile;
 
   /**
    * Creates a new action to compile C/C++ source files.
@@ -269,7 +279,8 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
       @Nullable Artifact grepIncludes,
       ImmutableList<Artifact> additionalOutputs,
       NestedSet<Artifact> moduleFiles,
-      Artifact modmapInputFile) {
+      Artifact modmapInputFile,
+      @Nullable Artifact snapshotFile) {
     super(
         owner,
         mandatoryInputs,
@@ -334,6 +345,7 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
     this.allowedDerivedInputs = allowedDerivedInputsBuilder.build();
     this.moduleFiles = moduleFiles;
     this.modmapInputFile = modmapInputFile;
+    this.snapshotFile = snapshotFile;
   }
 
   /** Constructor for serialization. */
@@ -366,7 +378,8 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
       ImmutableList<PathFragment> builtInIncludeDirectories,
       @Nullable PathFragment paramFilePath,
       NestedSet<Artifact> moduleFiles,
-      Artifact modmapInputFile) {
+      Artifact modmapInputFile,
+      @Nullable Artifact snapshotFile) {
     super(owner, mandatoryInputs, rawOutputs);
     this.gcnoFile = gcnoFile;
     this.sourceFile = sourceFile;
@@ -393,6 +406,7 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
     this.paramFilePath = paramFilePath;
     this.moduleFiles = moduleFiles;
     this.modmapInputFile = modmapInputFile;
+    this.snapshotFile = snapshotFile;
   }
 
   private static ImmutableSet<Artifact> collectOutputs(
@@ -667,12 +681,18 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
         additionalInputs =
             NestedSetBuilder.fromNestedSet(ccCompilationContext.getDeclaredIncludeSrcs())
                 .addTransitive(additionalPrunableHeaders)
-                .addAll(usedCpp20Modules)
                 .build();
         if (needsIncludeValidation) {
           verifyActionIncludePaths(systemIncludeDirs, siblingLayout);
         }
-        return additionalInputs;
+        // Note: usedCpp20Modules is intentionally NOT stored in the additionalInputs field —
+        // it is returned alongside additionalInputs here so that it flows into the action's
+        // inputs via addDiscoveredInputs, but kept separate so they are treated as dynamic
+        // inputs and excluded from the main action-cache digest.
+        return NestedSetBuilder.<Artifact>stableOrder()
+            .addTransitive(additionalInputs)
+            .addAll(usedCpp20Modules)
+            .build();
       }
       IncludeScanningHeaderData.Builder includeScanningHeaderDataBuilder =
           ccCompilationContext.createIncludeScanningHeaderData(
@@ -1472,7 +1492,20 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
     }
 
     if (shouldScanIncludes) {
-      updateActionInputs(additionalInputs);
+      // Always inject usedCpp20Modules at execution time so they are available to the compiler
+      // but excluded from the main action-cache digest. This must happen regardless of
+      // shouldScanIncludes: for .cppm files shouldScanIncludes is always false, yet the modules
+      // must still be present in the sandbox for the compile to succeed.
+      if (usedCpp20Modules != null && !usedCpp20Modules.isEmpty()) {
+        updateActionInputs(
+            NestedSetBuilder.<Artifact>stableOrder()
+                .addTransitive(additionalInputs)
+                .addAll(usedCpp20Modules)
+                .build());
+      }
+      else {
+        updateActionInputs(additionalInputs);
+      }
     }
 
     ActionExecutionContext spawnContext;
@@ -1567,14 +1600,16 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
             siblingRepositoryLayout,
             pathMapper);
     dotDContents = null; // Garbage collect in-memory .d contents.
-
-    if (usedCpp20Modules != null) {
+    if (usedCpp20Modules != null && snapshotFile == null) {
+      // With a TU snapshot the .pcm files are tracked by dynamicInputDigest instead,
+      // so they must stay out of the main digest here.
       discoveredInputs =
           NestedSetBuilder.<Artifact>stableOrder()
               .addAll(usedCpp20Modules)
               .addTransitive(discoveredInputs)
               .build();
     }
+
     updateActionInputs(discoveredInputs);
 
     // hdrs_check: This cannot be switched off for C++ build actions,
@@ -1681,6 +1716,12 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
 
     if (discoversInputs()) {
       inputsBuilder.addTransitive(getAdditionalInputs());
+    }
+    // usedCpp20Modules are kept separate from additionalInputs so they are treated as dynamic
+    // inputs (excluded from the main action-cache digest), but must be included in the spawn
+    // so .pcm files are in the sandbox.
+    if (usedCpp20Modules != null && !usedCpp20Modules.isEmpty()) {
+      inputsBuilder.addAll(usedCpp20Modules);
     }
     if (paramFileActionInput != null) {
       inputsBuilder.add(paramFileActionInput);
@@ -2079,5 +2120,442 @@ public class CppCompileAction extends AbstractAction implements IncludeScannable
   public static boolean isCpp20ModuleCompilationAction(String actionName) {
     return actionName.equals(CppActionNames.CPP20_MODULE_COMPILE)
         || actionName.equals(CppActionNames.CPP20_MODULE_CODEGEN);
+  }
+
+  @Override
+  public boolean usesSplitMandatoryInputsActionCacheCheck() {
+    // Enable split check for C++20 module compilation actions AND for regular C++ compilations
+    // that support rebuild query (have a snapshot file). This allows us to distinguish between
+    // mandatory input changes (source/headers/flags) and discovered input changes (.pcm files).
+    return isCpp20ModuleCompilationAction(actionName) || snapshotFile != null;
+  }
+
+  /** Returns the set of C++20 named module BMI (.pcm) files used by this compilation. */
+  public ImmutableSet<Artifact> getUsedCpp20Modules() {
+    return usedCpp20Modules != null ? usedCpp20Modules : ImmutableSet.of();
+  }
+
+  @Override
+  public NestedSet<Artifact> getDynamicInputs() {
+    NestedSetBuilder<Artifact> builder = NestedSetBuilder.stableOrder();
+    if (usedCpp20Modules != null) {
+      builder.addAll(usedCpp20Modules);
+    }
+    return builder.build();
+  }
+
+  @Override
+  public boolean supportsRebuildQuery() {
+    // Support rebuild query for actions that have a snapshot file.
+    // The snapshotFile is only set when the cpp_modules_rebuild_query feature is enabled
+    // and the action is a C++ compilation that might have module dependencies.
+    return snapshotFile != null;
+  }
+
+  @Override
+  public boolean runRebuildQuery(Path execRoot, ImmutableSet<String> unchangedDynamicInputPaths) {
+    boolean debugLog = "1".equals(System.getenv("BAZEL_DEBUG_REBUILD_QUERY"));
+    boolean timingLog = "1".equals(System.getenv("BAZEL_REBUILD_QUERY_TIMING"));
+    boolean disableUnchanged = "1".equals(System.getenv("BAZEL_RQ_DISABLE_UNCHANGED"));
+    // In-process query path (clang_queryModuleRebuild C API); falls back to the
+    // spawned-compiler query below when unavailable or on any failure.
+    if (RebuildQueryWorkerPool.isAvailable() || RebuildQueryJni.isAvailable()) {
+      Boolean jniVerdict =
+          runRebuildQueryViaJni(execRoot, unchangedDynamicInputPaths, debugLog, timingLog,
+              disableUnchanged);
+      if (jniVerdict != null) {
+        return jniVerdict;
+      }
+    }
+    return runRebuildQueryViaSubprocess(
+        execRoot, unchangedDynamicInputPaths, debugLog, timingLog, disableUnchanged);
+  }
+
+  /**
+   * Cleared for the rest of the server's life once a compiler rejects the unchanged-module list, so
+   * that compilers predating that flag do not fail every query and lose all skips.
+   */
+  private static volatile boolean unchangedModulesSupported = true;
+
+  private boolean runRebuildQueryViaSubprocess(
+      Path execRoot,
+      ImmutableSet<String> unchangedDynamicInputPaths,
+      boolean debugLog,
+      boolean timingLog,
+      boolean disableUnchanged) {
+    try {
+      // Build command: original compile command + query flags.
+      // Strip output-producing flags (-MD/-MF/-o/-c/-fmodule-output/-ftu-snapshot-output)
+      // because the rebuild query runs outside the sandbox and should not write any files.
+      List<String> compileArgs = getArguments();
+      ImmutableList.Builder<String> queryArgs = ImmutableList.<String>builder();
+      boolean skipNext = false;
+      for (int i = 0; i < compileArgs.size(); i++) {
+        if (skipNext) {
+          skipNext = false;
+          continue;
+        }
+        String arg = compileArgs.get(i);
+        // Skip output-related flags.
+        if (arg.equals("-MD") || arg.equals("-MMD") || arg.equals("-c")) {
+          continue;
+        }
+        if (arg.equals("-MF") || arg.equals("-o")) {
+          skipNext = true; // Skip the next argument (the file path).
+          continue;
+        }
+        if (arg.startsWith("-fmodule-output=") || arg.startsWith("-ftu-snapshot-output=")) {
+          continue;
+        }
+        queryArgs.add(arg);
+      }
+      queryArgs.add("-query-module-rebuild-info");
+
+      // Pass the previous build's snapshot file to the compiler for comparison.
+      String snapshotPath = null;
+      if (snapshotFile != null) {
+        Path snapshotPathObj = execRoot.getRelative(snapshotFile.getExecPath());
+        if (snapshotPathObj.exists()) {
+          snapshotPath = snapshotPathObj.getPathString();
+          queryArgs.add("-fmodule-rebuild-query-snapshot=" + snapshotPath);
+        }
+      }
+      if (!unchangedModulesSupported) {
+        disableUnchanged = true;
+      }
+      int unchangedModulesCount = 0;
+      if (!disableUnchanged && snapshotPath != null && !unchangedDynamicInputPaths.isEmpty()) {
+        ImmutableSet<String> unchangedModuleNames =
+            collectUnchangedModuleNames(execRoot, unchangedDynamicInputPaths, debugLog);
+        if (!unchangedModuleNames.isEmpty()) {
+          PathFragment unchangedJsonFragment =
+              snapshotFile.getExecPath().getParentDirectory().getRelative(
+                  snapshotFile.getExecPath().getBaseName() + ".unchanged.json");
+          Path unchangedJsonPath = execRoot.getRelative(unchangedJsonFragment);
+          try {
+            FileSystemUtils.writeContent(
+                unchangedJsonPath, buildUnchangedModulesJson(unchangedModuleNames));
+            queryArgs.add(
+                "-fmodule-rebuild-query-unchanged-modules=" + unchangedJsonPath.getPathString());
+            unchangedModulesCount = unchangedModuleNames.size();
+            if (debugLog) {
+              System.out.println("[REBUILD_QUERY] action=" + actionName
+                  + " unchanged_modules=" + unchangedModuleNames.size()
+                  + "/" + unchangedDynamicInputPaths.size()
+                  + " json=" + unchangedJsonPath.getPathString());
+            }
+          } catch (IOException e) {
+            // Non-fatal: without the list the compiler just queries every module as before.
+            logger.atWarning().withCause(e).log(
+                "Rebuild query: failed to write unchanged modules file for %s", actionName);
+          }
+        } else if (debugLog) {
+          System.out.println("[REBUILD_QUERY] action=" + actionName
+              + " no unchanged paths mapped to module names ("
+              + unchangedDynamicInputPaths.size() + " unchanged paths)");
+        }
+      }
+      if ("1".equals(System.getenv("BAZEL_REBUILD_QUERY_REASONS"))) {
+        queryArgs.add("-fmodule-rebuild-query-reasons");
+      }
+
+      ImmutableList<String> args = queryArgs.build();
+      if (debugLog) {
+        System.out.println("[REBUILD_QUERY] action=" + actionName
+            + " snapshot=" + snapshotPath
+            + " args=" + String.join(" ", args));
+      }
+
+      ProcessBuilder pb = new ProcessBuilder(args)
+          .directory(execRoot.getPathFile())
+          .redirectErrorStream(true);
+      long queryStartNanos = System.nanoTime();
+      Process process = pb.start();
+      // Wait with a timeout BEFORE draining stdout: readAllBytes() blocks until EOF, so
+      // reading first would hang indefinitely on an unresponsive compiler and the timeout
+      // would never be reached. The query verdict is small JSON (well under the pipe
+      // buffer), so the child cannot block on writing before it exits.
+      if (!process.waitFor(REBUILD_QUERY_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+        process.destroyForcibly();
+        logger.atWarning().log(
+            "Rebuild query timed out after %d seconds for %s, will rebuild",
+            REBUILD_QUERY_TIMEOUT_SECONDS, actionName);
+        if (debugLog) {
+          System.out.println("[REBUILD_QUERY] TIMEOUT for " + actionName
+              + " after " + REBUILD_QUERY_TIMEOUT_SECONDS + "s");
+        }
+        return true;
+      }
+      String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+      int exitCode = process.exitValue();
+      long queryMs = (System.nanoTime() - queryStartNanos) / 1000000L;
+      if (timingLog) {
+        System.out.println("[RQ_PERF] action=" + actionName
+            + " query_ms=" + queryMs
+            + " unchanged_modules=" + unchangedModulesCount
+            + " exitCode=" + exitCode);
+      }
+
+      if (debugLog) {
+        System.out.println("[REBUILD_QUERY] action=" + actionName
+            + " exitCode=" + exitCode + " output=" + output);
+      }
+
+      if (exitCode != 0) {
+        if (unchangedModulesCount > 0
+            && output.contains("unknown argument")
+            && output.contains("-fmodule-rebuild-query-unchanged-modules")) {
+          unchangedModulesSupported = false;
+          logger.atInfo().log(
+              "Compiler rejects -fmodule-rebuild-query-unchanged-modules; retrying without it");
+          return runRebuildQueryViaSubprocess(
+              execRoot, unchangedDynamicInputPaths, debugLog, timingLog, true);
+        }
+        // Query failed — rebuild to be safe.
+        logger.atWarning().log(
+            "Rebuild query exited with code %d for %s, will rebuild. Output: %s",
+            exitCode, actionName, output);
+        return true;
+      }
+
+      // Parse the JSON result. The output may contain warnings/errors before the JSON.
+      // Extract the JSON object from the output (first '{' to last '}').
+      int jsonStart = output.indexOf('{');
+      int jsonEnd = output.lastIndexOf('}');
+      if (jsonStart < 0 || jsonEnd < 0 || jsonEnd <= jsonStart) {
+        logger.atWarning().log(
+            "Rebuild query produced no parseable JSON for %s, will rebuild. Output: %s",
+            actionName, output);
+        return true;
+      }
+      String jsonStr = output.substring(jsonStart, jsonEnd + 1);
+      boolean needsRebuild = JsonParser.parseString(jsonStr)
+          .getAsJsonObject()
+          .get("needs_rebuild")
+          .getAsBoolean();
+      if (debugLog) {
+        System.out.println("[REBUILD_QUERY] action=" + actionName
+            + " json=" + jsonStr + " needsRebuild=" + needsRebuild);
+      }
+      return needsRebuild;
+    } catch (Exception e) {
+      // Any failure — log and rebuild to be safe.
+      logger.atWarning().withCause(e).log(
+          "Rebuild query failed for %s, will rebuild", actionName);
+      return true;
+    }
+  }
+
+  /**
+   * Runs the rebuild query in-process via the libclang C API (JNI). Returns null when that path
+   * cannot produce a verdict, in which case the caller falls back to the spawned-compiler query.
+   */
+  private Boolean runRebuildQueryViaJni(
+      Path execRoot,
+      ImmutableSet<String> unchangedDynamicInputPaths,
+      boolean debugLog,
+      boolean timingLog,
+      boolean disableUnchanged) {
+    try {
+      if (snapshotFile == null) {
+        return null;
+      }
+      Path snapshotPathObj = execRoot.getRelative(snapshotFile.getExecPath());
+      if (!snapshotPathObj.exists()) {
+        return null;
+      }
+      List<String> compileArgs = getArguments();
+      if (compileArgs.isEmpty()) {
+        return null;
+      }
+      String argv0Raw = compileArgs.get(0);
+      String argv0Abs =
+          argv0Raw.startsWith("/") ? argv0Raw : execRoot.getRelative(argv0Raw).getPathString();
+      String argv0 = RebuildQueryJni.resolveCompilerArgv0(argv0Abs);
+      if (argv0 == null) {
+        if (debugLog) {
+          System.out.println("[REBUILD_QUERY_JNI] cannot resolve compiler argv0 for " + actionName
+              + ", falling back to CLI query");
+        }
+        return null;
+      }
+      ImmutableList.Builder<String> argvBuilder = ImmutableList.builder();
+      argvBuilder.add(argv0);
+      ImmutableList.Builder<String> modNames = ImmutableList.builder();
+      ImmutableList.Builder<String> modPaths = ImmutableList.builder();
+      // The C API takes no response files: expand @file args (e.g. the .modmap holding
+      // -fmodule-file mappings) into plain arguments.
+      ImmutableList.Builder<String> expandedArgs = ImmutableList.builder();
+      for (int i = 1; i < compileArgs.size(); i++) {
+        String arg = compileArgs.get(i);
+        if (arg.startsWith("@")) {
+          Path paramFile = execRoot.getRelative(arg.substring(1));
+          for (String line : FileSystemUtils.readLinesAsLatin1(paramFile)) {
+            for (String token : line.trim().split("\\s+")) {
+              if (!token.isEmpty()) {
+                expandedArgs.add(token);
+              }
+            }
+          }
+        } else {
+          expandedArgs.add(arg);
+        }
+      }
+      boolean skipNextArg = false;
+      for (String arg : expandedArgs.build()) {
+        if (skipNextArg) {
+          skipNextArg = false;
+          continue;
+        }
+        // The C API rejects plugins/PCH and -mllvm pass-through; these are
+        // codegen/usage-recording options that cannot affect the rebuild verdict.
+        if (arg.startsWith("-fplugin=") || arg.startsWith("-fplugin-arg-")) {
+          continue;
+        }
+        if (arg.equals("-mllvm")) {
+          skipNextArg = true;
+          continue;
+        }
+        argvBuilder.add(arg);
+        if (arg.startsWith("-fmodule-file=")) {
+          String mapping = arg.substring("-fmodule-file=".length());
+          int eq = mapping.indexOf('=');
+          if (eq > 0) {
+            String pcmPath = mapping.substring(eq + 1);
+            if (pcmPath.startsWith("./")) {
+              pcmPath = pcmPath.substring(2);
+            }
+            modNames.add(mapping.substring(0, eq));
+            modPaths.add(execRoot.getRelative(pcmPath).getPathString());
+          }
+        }
+      }
+      ImmutableList<String> unchangedModuleNames =
+          disableUnchanged
+              ? ImmutableList.of()
+              : ImmutableList.copyOf(
+                  collectUnchangedModuleNames(execRoot, unchangedDynamicInputPaths, debugLog));
+      long queryStartNanos = System.nanoTime();
+      String queryMode = "jni";
+      RebuildQueryJni.Outcome outcome = null;
+      if (RebuildQueryWorkerPool.isAvailable()) {
+        outcome =
+            RebuildQueryWorkerPool.query(
+                snapshotPathObj.getPathString(),
+                execRoot.getPathString(),
+                argvBuilder.build(),
+                modNames.build(),
+                modPaths.build(),
+                unchangedModuleNames);
+        queryMode = "worker";
+      }
+      if (outcome == null && RebuildQueryJni.isAvailable()) {
+        outcome =
+            RebuildQueryJni.query(
+                snapshotPathObj.getPathString(),
+                execRoot.getPathString(),
+                argvBuilder.build(),
+                modNames.build(),
+                modPaths.build(),
+                unchangedModuleNames);
+        queryMode = "jni";
+      }
+      long queryMs = (System.nanoTime() - queryStartNanos) / 1000000L;
+      if (outcome == null) {
+        return null;
+      }
+      if (timingLog) {
+        System.out.println("[RQ_PERF] action=" + actionName
+            + " query_ms=" + queryMs
+            + " unchanged_modules=" + unchangedModuleNames.size()
+            + " mode=" + queryMode + " needsRebuild=" + outcome.needsRebuild);
+      }
+      if (debugLog) {
+        System.out.println("[REBUILD_QUERY_JNI] action=" + actionName
+            + " snapshot=" + snapshotPathObj.getPathString()
+            + " modules=" + modNames.build().size()
+            + " unchanged=" + unchangedModuleNames.size()
+            + " needsRebuild=" + outcome.needsRebuild
+            + " error=" + outcome.error
+            + " reason=" + outcome.reason);
+      }
+      return outcome.needsRebuild;
+    } catch (Exception e) {
+      logger.atWarning().withCause(e).log(
+          "Rebuild query (JNI) failed for %s, falling back to CLI query", actionName);
+      return null;
+    }
+  }
+
+  /**
+   * Maps dynamic input exec paths known to be unchanged to C++20 module names via this action's
+   * .modmap file (lines of the form `-fmodule-file=<NAME>=<PATH>`). Paths that do not appear in
+   * the modmap, such as textual headers, simply drop out.
+   */
+  private ImmutableSet<String> collectUnchangedModuleNames(
+      Path execRoot, ImmutableSet<String> unchangedDynamicInputPaths, boolean debugLog) {
+    try {
+      Path modmapPath = null;
+      for (Artifact input : getMandatoryInputs().toList()) {
+        if (input.getExecPathString().endsWith(".modmap")) {
+          modmapPath = execRoot.getRelative(input.getExecPath());
+          break;
+        }
+      }
+      if (modmapPath == null || !modmapPath.exists()) {
+        if (debugLog) {
+          System.out.println("[REBUILD_QUERY] no .modmap input found for " + actionName);
+        }
+        return ImmutableSet.of();
+      }
+      ImmutableSet.Builder<String> names = ImmutableSet.builder();
+      for (String line : FileSystemUtils.readLinesAsLatin1(modmapPath)) {
+        if (!line.startsWith("-fmodule-file=")) {
+          continue;
+        }
+        int eq = line.indexOf('=', "-fmodule-file=".length());
+        if (eq < 0) {
+          continue;
+        }
+        String moduleName = line.substring("-fmodule-file=".length(), eq);
+        String modulePath = line.substring(eq + 1);
+        if (modulePath.startsWith("./")) {
+          modulePath = modulePath.substring(2);
+        }
+        if (unchangedDynamicInputPaths.contains(modulePath)) {
+          names.add(moduleName);
+        }
+      }
+      return names.build();
+    } catch (IOException e) {
+      if (debugLog) {
+        System.out.println(
+            "[REBUILD_QUERY] failed to read modmap for " + actionName + ": " + e);
+      }
+      return ImmutableSet.of();
+    }
+  }
+
+  /** Builds the trusted JSON list consumed by -fmodule-rebuild-query-unchanged-modules. */
+  private static byte[] buildUnchangedModulesJson(ImmutableSet<String> moduleNames) {
+    StringBuilder json = new StringBuilder("{\"version\":1,\"unchanged_modules\":[");
+    boolean first = true;
+    for (String name : moduleNames) {
+      if (!first) {
+        json.append(',');
+      }
+      first = false;
+      json.append('"');
+      for (int i = 0; i < name.length(); i++) {
+        char c = name.charAt(i);
+        if (c == '"' || c == '\\') {
+          json.append('\\');
+        }
+        json.append(c);
+      }
+      json.append('"');
+    }
+    json.append("]}");
+    return json.toString().getBytes(StandardCharsets.UTF_8);
   }
 }

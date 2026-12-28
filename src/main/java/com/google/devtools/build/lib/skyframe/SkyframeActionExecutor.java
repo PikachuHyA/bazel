@@ -587,6 +587,16 @@ public final class SkyframeActionExecutor {
   }
 
   /**
+   * Removes the cache entry for the given action. Used by rebuild query logic when
+   * it determines that a rebuild is needed.
+   */
+  void removeCacheEntry(Action action) {
+    if (actionCacheChecker.enabled()) {
+      actionCacheChecker.removeCacheEntry(action);
+    }
+  }
+
+  /**
    * Executes the provided action on the current thread. Returns the ActionExecutionValue with the
    * result, either computed here or already computed on another thread.
    */
@@ -728,6 +738,57 @@ public final class SkyframeActionExecutor {
    * if the action is up to date, and non-null if it needs to be executed, in which case that token
    * should be provided to the ActionCacheChecker after execution.
    */
+  boolean useSplitMandatoryInputsActionCacheCheck(Action action) {
+    return actionCacheChecker.useSplitMandatoryInputsActionCacheCheck(action);
+  }
+
+  boolean mandatoryInputsMatch(Action action, byte[] mandatoryInputsDigest) {
+    return actionCacheChecker.mandatoryInputsMatch(action, mandatoryInputsDigest);
+  }
+
+  /** Checks if the dynamic input digest matches the cached entry. */
+  boolean dynamicInputDigestMatch(Action action, @Nullable byte[] dynamicInputDigest) {
+    return actionCacheChecker.dynamicInputDigestMatch(action, dynamicInputDigest);
+  }
+
+  /**
+   * Reports a cache hit for the given action. Used for deferred hit reporting
+   * when rebuild query actions need to verify dynamicInputDigest before confirming the hit.
+   */
+  void accountCacheHit() {
+    actionCacheChecker.accountCacheHit();
+  }
+
+  /**
+   * Updates the dynamic input state of the cached entry for the given action.
+   * Used after a rebuild query SKIP to persist the current paths and digest for future cache hits.
+   */
+  void updateDynamicInputState(
+      Action action,
+      @Nullable byte[] dynamicInputDigest,
+      NestedSet<Artifact> dynamicInputs,
+      Map<String, String> dynamicInputDigestHex) {
+    if (actionCacheChecker.enabled()) {
+      actionCacheChecker.updateDynamicInputState(
+          action, dynamicInputDigest, dynamicInputs, dynamicInputDigestHex);
+    }
+  }
+
+  /** Returns the baseline per-dynamic-input digests (exec path -> hex) for the action. */
+  @Nullable
+  Map<String, String> getBaselineDynamicInputDigests(Action action) {
+    return actionCacheChecker.getBaselineDynamicInputDigests(action);
+  }
+
+  /**
+   * Returns the explanation handler (reporter) if --explain is enabled, null otherwise.
+   * Used to post DEPCHECKER events directly to the reporter, bypassing Skyframe event replay.
+   */
+  @Nullable
+  EventHandler getExplanationHandler() {
+    return options.getOptions(BuildRequestOptions.class).explanationPath != null ? reporter : null;
+  }
+
   Token checkActionCache(
       ExtendedEventHandler eventHandler,
       Action action,
@@ -736,6 +797,7 @@ public final class SkyframeActionExecutor {
       ArtifactPathResolver artifactPathResolver,
       long actionStartTime,
       List<Artifact> resolvedCacheArtifacts,
+      @Nullable byte[] mandatoryInputsDigest,
       Map<String, String> clientEnv)
       throws ActionExecutionException, InterruptedException {
     Token token;
@@ -758,6 +820,7 @@ public final class SkyframeActionExecutor {
           actionCacheChecker.getTokenIfNeedToExecute(
               action,
               resolvedCacheArtifacts,
+              mandatoryInputsDigest,
               clientEnv,
               getOutputPermissions(),
               handler,
@@ -800,6 +863,7 @@ public final class SkyframeActionExecutor {
                 actionCacheChecker.getTokenUnconditionallyAfterFailureToRecordActionCacheHit(
                     action,
                     resolvedCacheArtifacts,
+                    mandatoryInputsDigest,
                     clientEnv,
                     getOutputPermissions(),
                     handler,
@@ -838,7 +902,9 @@ public final class SkyframeActionExecutor {
       InputMetadataProvider inputMetadataProvider,
       OutputMetadataStore outputMetadataStore,
       Token token,
-      Map<String, String> clientEnv)
+      Map<String, String> clientEnv,
+      @Nullable byte[] mandatoryInputsDigest,
+      @Nullable byte[] dynamicInputDigest)
       throws ActionExecutionException, InterruptedException {
     if (!actionCacheChecker.enabled()) {
       return;
@@ -853,7 +919,9 @@ public final class SkyframeActionExecutor {
           clientEnv,
           getOutputPermissions(),
           actionExecutionSalt,
-          useArchivedTreeArtifacts(action));
+          useArchivedTreeArtifacts(action),
+          mandatoryInputsDigest,
+          dynamicInputDigest);
     } catch (IOException e) {
       // Skyframe has already done all the filesystem access needed for outputs and swallows
       // IOExceptions for inputs. So an IOException is impossible here.
@@ -866,10 +934,10 @@ public final class SkyframeActionExecutor {
   }
 
   @Nullable
-  List<Artifact> getActionCachedInputs(Action action, PackageRootResolver resolver)
+  List<Artifact> getActionCachedInputs(Action action, PackageRootResolver resolver, boolean isDynamicInput)
       throws AlreadyReportedActionExecutionException, InterruptedException {
     try {
-      return actionCacheChecker.getCachedInputs(action, resolver);
+      return actionCacheChecker.getCachedInputs(action, resolver, isDynamicInput);
     } catch (PackageRootResolver.PackageRootException e) {
       printError(e.getMessage(), action);
       throw new AlreadyReportedActionExecutionException(

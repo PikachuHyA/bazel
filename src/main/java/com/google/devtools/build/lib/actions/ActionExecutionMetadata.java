@@ -13,8 +13,10 @@
 // limitations under the License.
 package com.google.devtools.build.lib.actions;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.devtools.build.lib.cmdline.RepositoryMapping;
 import com.google.devtools.build.lib.concurrent.ThreadSafety.ThreadSafe;
+import com.google.devtools.build.lib.vfs.Path;
 import javax.annotation.Nullable;
 
 /**
@@ -124,5 +126,41 @@ public interface ActionExecutionMetadata extends ActionAnalysisMetadata {
    */
   default boolean mayModifySpawnOutputsAfterExecution() {
     return false;
+  }
+
+  /**
+   * Returns true if this action supports a rebuild query mechanism when only discovered inputs
+   * (e.g., C++20 module .pcm files) have changed but mandatory inputs are unchanged.
+   *
+   * <p>When this returns true and the action cache reports a miss despite matching mandatory
+   * inputs, the build system will call {@link #runRebuildQuery} to determine whether the
+   * cached outputs can be reused.
+   */
+  default boolean supportsRebuildQuery() {
+    return false;
+  }
+
+  /**
+   * Runs a rebuild query to determine if this action needs to be re-executed when only
+   * discovered inputs have changed.
+   *
+   * @param execRoot the execution root directory
+   * @return true if the action needs to be re-executed, false if cached outputs can be reused
+   */
+  default boolean runRebuildQuery(Path execRoot) {
+    return true; // default: rebuild
+  }
+
+  /**
+   * Runs a rebuild query, additionally informing the compiler which discovered inputs (e.g.,
+   * module .pcm files) are byte-for-byte unchanged since the query snapshot was produced, so it
+   * can skip re-querying those modules.
+   *
+   * @param execRoot the execution root directory
+   * @param unchangedDynamicInputPaths exec paths of dynamic inputs unchanged since the snapshot
+   * @return true if the action needs to be re-executed, false if cached outputs can be reused
+   */
+  default boolean runRebuildQuery(Path execRoot, ImmutableSet<String> unchangedDynamicInputPaths) {
+    return runRebuildQuery(execRoot);
   }
 }

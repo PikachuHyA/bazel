@@ -60,6 +60,7 @@ java_library(
         "ActionLookupValue.java",
         "ActionOwner.java",
         "ActionProgressEvent.java",
+        "MandatoryInputsDigestUtils.java",
         "ActionRegistry.java",
         "ActionResult.java",
         "ActionResultReceivedEvent.java",

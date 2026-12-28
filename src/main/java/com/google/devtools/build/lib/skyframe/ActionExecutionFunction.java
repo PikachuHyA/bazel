@@ -27,12 +27,14 @@ import com.google.common.collect.Collections2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.io.BaseEncoding;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.MultimapBuilder;
 import com.google.common.collect.SetMultimap;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.Action;
+import com.google.devtools.build.lib.actions.ActionCacheChecker;
 import com.google.devtools.build.lib.actions.ActionCacheChecker.Token;
 import com.google.devtools.build.lib.actions.ActionCompletionEvent;
 import com.google.devtools.build.lib.actions.ActionExecutedEvent.ErrorTiming;
@@ -48,10 +50,12 @@ import com.google.devtools.build.lib.actions.DiscoveredInputsEvent;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.InputMetadataProvider;
 import com.google.devtools.build.lib.actions.LostInputsActionExecutionException;
+import com.google.devtools.build.lib.actions.MandatoryInputsDigestUtils;
 import com.google.devtools.build.lib.actions.PackageRootResolver;
 import com.google.devtools.build.lib.actions.RichArtifactData;
 import com.google.devtools.build.lib.actions.RichDataProducingAction;
 import com.google.devtools.build.lib.actions.SpawnMetrics;
+import com.google.devtools.build.lib.actions.cache.MetadataDigestUtils;
 import com.google.devtools.build.lib.actions.cache.OutputMetadataStore;
 import com.google.devtools.build.lib.analysis.BlazeDirectories;
 import com.google.devtools.build.lib.bugreport.BugReport;
@@ -86,13 +90,20 @@ import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever;
 import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.RetrievalContext;
 import com.google.devtools.build.lib.skyframe.serialization.SkyValueRetriever.SerializableSkyKeyComputeState;
 import com.google.devtools.build.lib.skyframe.serialization.analysis.RemoteAnalysisCachingDependenciesProvider;
+import com.google.devtools.build.lib.events.Event;
+import com.google.devtools.build.lib.events.EventHandler;
+import com.google.devtools.build.lib.events.EventKind;
 import com.google.devtools.build.lib.util.DetailedExitCode;
 import com.google.devtools.build.lib.util.DetailedExitCode.DetailedExitCodeComparator;
 import com.google.devtools.build.lib.util.Pair;
 import com.google.devtools.build.lib.util.io.TimestampGranularityMonitor;
 import com.google.devtools.build.lib.vfs.FileSystem;
+import com.google.devtools.build.lib.vfs.FileStatus;
+import com.google.devtools.build.lib.vfs.Path;
 import com.google.devtools.build.lib.vfs.PathFragment;
 import com.google.devtools.build.lib.vfs.Root;
+import com.google.devtools.build.lib.vfs.Symlinks;
+import com.google.devtools.build.lib.vfs.XattrProvider;
 import com.google.devtools.build.skyframe.MemoizingEvaluator;
 import com.google.devtools.build.skyframe.NodeEntry;
 import com.google.devtools.build.skyframe.SkyFunction;
@@ -101,6 +112,7 @@ import com.google.devtools.build.skyframe.SkyKey;
 import com.google.devtools.build.skyframe.SkyValue;
 import com.google.devtools.build.skyframe.SkyframeLookupResult;
 import com.google.errorprone.annotations.CanIgnoreReturnValue;
+import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -534,6 +546,237 @@ public final class ActionExecutionFunction implements SkyFunction {
   }
 
   /**
+   * Handles rebuild query for actions with dynamic inputs.
+   *
+   * <p>Three-phase check:
+   * <ul>
+   *   <li>Phase 1: mandatoryInputsDigest - already checked in collectInputs</li>
+   *   <li>Phase 2: main digest (excl. dynamic inputs) - checked via checkActionCache</li>
+   *   <li>Phase 3: dynamicInputDigest - checked here</li>
+   * </ul>
+   *
+   * <p>When cache "hits" (main digest matched, token == null):
+   * <ul>
+   *   <li>Check dynamicInputDigest</li>
+   *   <li>If matches → true cache hit (account hit, token remains null)</li>
+   *   <li>If doesn't match → run rebuild query</li>
+   * </ul>
+   *
+   * <p>When cache "misses" (main digest didn't match, token != null):
+   * <ul>
+   *   <li>Remove cache entry and rebuild</li>
+   * </ul>
+   *
+   * <p>After this method returns, the main flow checks state.token:
+   * <ul>
+   *   <li>If token == null → cache hit, return cached outputs</li>
+   *   <li>If token != null → execute the action</li>
+   * </ul>
+   */
+  private void handleRebuildQuery(Action action, InputDiscoveryState state)
+      throws InterruptedException {
+    checkState(action.supportsRebuildQuery(), "handleRebuildQuery called for action that doesn't support rebuild query: %s", action);
+
+    // Main digest didn't match, remove cache entry and rebuild
+    if (state.token != null) {
+      skyframeActionExecutor.removeCacheEntry(action);
+      // dynamicInputDigest will be computed lazily in updateActionCache if needed
+      return;
+    }
+
+    // Main digest matched (cache hit), need to check dynamicInputDigest
+    // Input discovery was already done above, so metadata is available.
+    NestedSet<Artifact> dynamicInputs =
+        getDynamicInputsForRebuildQuery(action, state.allInputs.actionCacheDynamicInputs);
+    state.dynamicInputDigest = computeDynamicInputDigest(dynamicInputs, state);
+    if (!dynamicInputs.isEmpty() && state.dynamicInputDigest == null) {
+      skyframeActionExecutor.removeCacheEntry(action);
+      state.token = Token.createForAction(action);
+      reportRebuildQueryEvent(action, "Rebuilding", "dynamic input metadata unavailable");
+      return;
+    }
+    boolean dynamicDigestMatched =
+        skyframeActionExecutor.dynamicInputDigestMatch(action, state.dynamicInputDigest);
+
+    if (dynamicDigestMatched) {
+      // True cache hit — report it now (deferred from ActionCacheChecker)
+      skyframeActionExecutor.accountCacheHit();
+      return;
+    }
+
+    // Only dynamic inputs (.pcm files) changed, run rebuild query.
+    // Diff the current per-file digests against the baseline stored with the cache entry
+    // (established when the snapshot was last produced or refreshed after a SKIP) so the
+    // compiler can skip querying modules whose BMI is unchanged.
+    Path execRoot = skyframeActionExecutor.getExecRoot();
+    Map<String, String> currentDynamicInputDigestHex =
+        computeDynamicInputDigestHex(dynamicInputs, state);
+    ImmutableSet<String> unchangedDynamicInputPaths =
+        computeUnchangedDynamicInputPaths(action, currentDynamicInputDigestHex);
+    boolean needsRebuild;
+    try (SilentCloseable c = Profiler.instance().profile(ProfilerTask.ACTION_CHECK, "rebuild query")) {
+      needsRebuild = action.runRebuildQuery(execRoot, unchangedDynamicInputPaths);
+    }
+
+    if (needsRebuild) {
+      // Rebuild query says we need to rebuild.
+      skyframeActionExecutor.removeCacheEntry(action);
+      state.token = Token.createForAction(action); // Mark as needs execution
+      reportRebuildQueryEvent(action, "Rebuilding", "rebuild needed");
+    } else {
+      // Rebuild query SKIP — state.token remains null, main flow will handle cache hit return.
+      // Persist the current dynamicInputDigest so that subsequent builds get a true cache hit
+      // instead of re-running the rebuild query.
+      skyframeActionExecutor.updateDynamicInputState(
+          action, state.dynamicInputDigest, dynamicInputs, currentDynamicInputDigestHex);
+      skyframeActionExecutor.accountCacheHit(); // Count rebuild query SKIP as cache hit
+      reportRebuildQueryEvent(action, "Skipping", "no rebuild needed");
+    }
+  }
+
+  /**
+   * Posts a DEPCHECKER event for rebuild query results directly to the explanation handler.
+   * This bypasses Skyframe event storage to avoid replay on subsequent builds.
+   */
+  private void reportRebuildQueryEvent(Action action, String prefix, String result) {
+    EventHandler handler = skyframeActionExecutor.getExplanationHandler();
+    if (handler != null) {
+      handler.handle(
+          Event.of(
+              EventKind.DEPCHECKER,
+              null,
+              prefix + " " + action.prettyPrint()
+                  + ": rebuild query determined " + result + "."));
+    }
+  }
+
+  /**
+   * Computes the dynamicInputDigest for the given action.
+   * Input discovery must have been done prior to calling this method.
+   */
+  private static NestedSet<Artifact> getDynamicInputsForRebuildQuery(
+      Action action, @Nullable List<Artifact> actionCacheDynamicInputs) {
+    NestedSetBuilder<Artifact> builder = NestedSetBuilder.stableOrder();
+    if (actionCacheDynamicInputs != null) {
+      builder.addAll(actionCacheDynamicInputs);
+    }
+    builder.addTransitive(action.getDynamicInputs());
+    return builder.build();
+  }
+
+  @Nullable
+  private static byte[] computeDynamicInputDigest(
+      NestedSet<Artifact> dynamicInputs, InputDiscoveryState state) {
+    if (dynamicInputs.isEmpty()) {
+      return null;
+    }
+    Map<String, FileArtifactValue> dynamicMap = new HashMap<>();
+    for (Artifact artifact : dynamicInputs.toList()) {
+      FileArtifactValue metadata =
+          MandatoryInputsDigestUtils.getInputMetadataMaybe(
+              state.compositeInputMetadataProvider, artifact);
+      if (metadata == null) {
+        return null;
+      }
+      dynamicMap.put(artifact.getExecPathString(), metadata);
+    }
+    return MetadataDigestUtils.fromMetadata(dynamicMap);
+  }
+
+  /**
+   * Computes per-dynamic-input content digests (lowercase hex), keyed by exec path. Inputs whose
+   * digest is unavailable are recorded as empty strings so they always count as changed.
+   */
+  private static Map<String, String> computeDynamicInputDigestHex(
+      NestedSet<Artifact> dynamicInputs, InputDiscoveryState state) {
+    Map<String, String> result = new HashMap<>();
+    for (Artifact artifact : dynamicInputs.toList()) {
+      FileArtifactValue metadata =
+          MandatoryInputsDigestUtils.getInputMetadataMaybe(
+              state.compositeInputMetadataProvider, artifact);
+      byte[] digest = metadata != null ? metadata.getDigest() : null;
+      result.put(
+          artifact.getExecPathString(),
+          digest != null ? BaseEncoding.base16().lowerCase().encode(digest) : "");
+    }
+    return result;
+  }
+
+  /**
+   * Returns the dynamic inputs whose content digest equals the baseline stored with the action
+   * cache entry, i.e. unchanged since the rebuild query snapshot was produced. Empty if no
+   * baseline is available (first query after entry creation predates this feature).
+   */
+  private ImmutableSet<String> computeUnchangedDynamicInputPaths(
+      Action action, Map<String, String> currentDynamicInputDigestHex) {
+    Map<String, String> baseline =
+        skyframeActionExecutor.getBaselineDynamicInputDigests(action);
+    if (baseline == null) {
+      return ImmutableSet.of();
+    }
+    ImmutableSet.Builder<String> unchanged = ImmutableSet.builder();
+    for (Map.Entry<String, String> entry : currentDynamicInputDigestHex.entrySet()) {
+      String hex = entry.getValue();
+      if (!hex.isEmpty() && hex.equals(baseline.get(entry.getKey()))) {
+        unchanged.add(entry.getKey());
+      }
+    }
+    return unchanged.build();
+  }
+
+  /**
+   * Computes the digest of the action's mandatory inputs. Callers should check for missing values
+   * before using the result, which may be null in error cases.
+   */
+  @Nullable
+  private byte[] computeMandatoryInputsDigest(Action action, Environment env)
+      throws InterruptedException, ActionExecutionException {
+    NestedSet<Artifact> mandatoryInputsSet = action.getMandatoryInputs();
+    ImmutableSet.Builder<SkyKey> mandatoryInputsKeysBuilder = ImmutableSet.builder();
+    for (Artifact leaf : mandatoryInputsSet.getLeaves()) {
+      mandatoryInputsKeysBuilder.add(Artifact.key(leaf));
+    }
+    for (NestedSet<Artifact> nonLeaf : mandatoryInputsSet.getNonLeaves()) {
+      mandatoryInputsKeysBuilder.add(ArtifactNestedSetKey.create(nonLeaf));
+    }
+    ImmutableSet<SkyKey> mandatoryInputsKeys = mandatoryInputsKeysBuilder.build();
+    SkyframeLookupResult lookupResult = env.getValuesAndExceptions(mandatoryInputsKeys);
+    if (env.valuesMissing() && !env.inErrorBubbling()) {
+      return null;
+    }
+    ImmutableList<Artifact> mandatoryInputs = mandatoryInputsSet.toList();
+    ActionExecutionFunctionExceptionHandler actionExecutionFunctionExceptionHandler =
+        createActionExecutionFunctionExceptionHandler(
+            action, lookupResult, mandatoryInputsKeys, () -> mandatoryInputs, Predicates.alwaysTrue());
+    actionExecutionFunctionExceptionHandler.accumulateAndMaybeThrowExceptions();
+    if (env.valuesMissing() && !env.inErrorBubbling()) {
+      return null;
+    }
+    ActionInputMap inputArtifactData = new ActionInputMap(mandatoryInputs.size());
+    Map<String, FileArtifactValue> inputMap = new HashMap<>(mandatoryInputs.size());
+    for (Artifact artifact : mandatoryInputs) {
+      SkyValue value =
+          getAndCheckInputSkyValue(
+              env,
+              action,
+              artifact,
+              mandatoryInputsKeys,
+              Predicates.alwaysTrue(),
+              actionExecutionFunctionExceptionHandler);
+      if (value == null || value instanceof MissingArtifactValue) {
+        return null;
+      }
+      ActionInputMapHelper.addToMap(
+          inputArtifactData, artifact, value, MetadataConsumerForMetrics.NO_OP);
+      inputMap.put(
+          artifact.getExecPathString(),
+          MandatoryInputsDigestUtils.getInputMetadataMaybe(inputArtifactData, artifact));
+    }
+    actionExecutionFunctionExceptionHandler.maybeThrowException();
+    return MandatoryInputsDigestUtils.fromMetadataMap(inputMap);
+  }
+
+  /**
    * An action's inputs needed for execution. May not just be the result of Action#getInputs(). If
    * the action cache's view of this action contains additional inputs, it will request metadata for
    * them, so we consider those inputs as dependencies of this action as well. Returns null if some
@@ -541,35 +784,111 @@ public final class ActionExecutionFunction implements SkyFunction {
    */
   @Nullable
   private AllInputs collectInputs(Action action, Environment env)
-      throws InterruptedException, AlreadyReportedActionExecutionException {
-    NestedSet<Artifact> allKnownInputs = action.getInputs();
+      throws InterruptedException, ActionExecutionFunctionException,
+          AlreadyReportedActionExecutionException {
+    byte[] mandatoryInputsDigest = null;
+    if (skyframeActionExecutor.useSplitMandatoryInputsActionCacheCheck(action)) {
+      // When the mandatory inputs of an action have changed, it will certainly have to be
+      // reexecuted. It is important that we detect this before requesting the previously discovered
+      // inputs from Skyframe as that could result in cycles that otherwise would not occur.
+      try {
+        mandatoryInputsDigest = computeMandatoryInputsDigest(action, env);
+      } catch (ActionExecutionException e) {
+        throw new ActionExecutionFunctionException(e);
+      }
+      if (env.valuesMissing()) {
+        return null;
+      }
+      if (mandatoryInputsDigest == null
+          || !skyframeActionExecutor.mandatoryInputsMatch(action, mandatoryInputsDigest)) {
+        action.resetDiscoveredInputs();
+        return new AllInputs(action.getInputs(), mandatoryInputsDigest,
+            /* mandatoryInputsMatched= */ false);
+      }
+    }
+
     if (action.inputsKnown()) {
-      return new AllInputs(allKnownInputs);
+      if (!action.supportsRebuildQuery()) {
+        return new AllInputs(
+            action.getInputs(), mandatoryInputsDigest, /* mandatoryInputsMatched= */ true);
+      }
+      List<Artifact> actionCacheDynamicInputs =
+          skyframeActionExecutor.getActionCachedInputs(
+              action, new PackageRootResolverWithEnvironment(env), /* isDynamicInput= */ true);
+      if (actionCacheDynamicInputs == null) {
+        checkState(env.valuesMissing(), action);
+        return null;
+      }
+      return new AllInputs(action.getInputs(), actionCacheDynamicInputs, mandatoryInputsDigest);
     }
 
     checkState(action.discoversInputs(), action);
     List<Artifact> actionCacheInputs =
         skyframeActionExecutor.getActionCachedInputs(
-            action, new PackageRootResolverWithEnvironment(env));
+            action, new PackageRootResolverWithEnvironment(env), /* isDynamicInput= */ false);
     if (actionCacheInputs == null) {
       checkState(env.valuesMissing(), action);
       return null;
     }
-    return new AllInputs(allKnownInputs, actionCacheInputs);
+    List<Artifact> actionCacheDynamicInputs = null;
+    if (action.supportsRebuildQuery()) {
+      actionCacheDynamicInputs = skyframeActionExecutor.getActionCachedInputs(
+            action, new PackageRootResolverWithEnvironment(env), /* isDynamicInput= */ true);
+        if (actionCacheDynamicInputs == null) {
+          checkState(env.valuesMissing(), action);
+          return null;
+        }
+    }
+    NestedSet<Artifact> allKnownInputs = action.getInputs();
+    return new AllInputs(allKnownInputs, actionCacheInputs, actionCacheDynamicInputs, mandatoryInputsDigest);
   }
 
   static class AllInputs {
     final NestedSet<Artifact> defaultInputs;
     @Nullable final List<Artifact> actionCacheInputs;
+    @Nullable final List<Artifact> actionCacheDynamicInputs;
+    @Nullable final byte[] mandatoryInputsDigest;
+    /** Whether mandatory inputs matched the cached entry (only meaningful when digest != null). */
+    final boolean mandatoryInputsMatched;
 
     AllInputs(NestedSet<Artifact> defaultInputs) {
       this.defaultInputs = checkNotNull(defaultInputs);
       this.actionCacheInputs = null;
+      this.actionCacheDynamicInputs = null;
+      this.mandatoryInputsDigest = null;
+      this.mandatoryInputsMatched = false;
     }
 
-    AllInputs(NestedSet<Artifact> defaultInputs, List<Artifact> actionCacheInputs) {
+    AllInputs(NestedSet<Artifact> defaultInputs, @Nullable byte[] mandatoryInputsDigest,
+        boolean mandatoryInputsMatched) {
+      this.defaultInputs = checkNotNull(defaultInputs);
+      this.actionCacheInputs = null;
+      this.actionCacheDynamicInputs = null;
+      this.mandatoryInputsDigest = mandatoryInputsDigest;
+      this.mandatoryInputsMatched = mandatoryInputsMatched;
+    }
+
+    AllInputs(
+        NestedSet<Artifact> defaultInputs,
+        List<Artifact> actionCacheDynamicInputs,
+        @Nullable byte[] mandatoryInputsDigest) {
+      this.defaultInputs = checkNotNull(defaultInputs);
+      this.actionCacheInputs = null;
+      this.actionCacheDynamicInputs = checkNotNull(actionCacheDynamicInputs);
+      this.mandatoryInputsDigest = mandatoryInputsDigest;
+      this.mandatoryInputsMatched = true;
+    }
+
+    AllInputs(
+        NestedSet<Artifact> defaultInputs,
+        List<Artifact> actionCacheInputs,
+        List<Artifact> actionCacheDynamicInputs,
+        @Nullable byte[] mandatoryInputsDigest) {
       this.defaultInputs = checkNotNull(defaultInputs);
       this.actionCacheInputs = checkNotNull(actionCacheInputs);
+      this.actionCacheDynamicInputs = actionCacheDynamicInputs;
+      this.mandatoryInputsDigest = mandatoryInputsDigest;
+      this.mandatoryInputsMatched = true; // If we reach here, mandatory inputs matched.
     }
 
     /** Compute the inputs to request from Skyframe. */
@@ -579,6 +898,9 @@ public final class ActionExecutionFunction implements SkyFunction {
       if (actionCacheInputs != null) {
         // actionCacheInputs is never a NestedSet.
         builder.addAll(actionCacheInputs);
+      }
+      if (actionCacheDynamicInputs != null) {
+        builder.addAll(actionCacheDynamicInputs);
       }
       return builder.build();
     }
@@ -700,6 +1022,38 @@ public final class ActionExecutionFunction implements SkyFunction {
             tsgm.get(),
             pathResolver);
 
+    // For actions that support rebuild queries: run input discovery BEFORE action cache check
+    // so that discovered inputs (e.g., C++20 module .pcm files) are available for the
+    // two-phase cache check.
+    if (action.supportsRebuildQuery()
+        && action.discoversInputs()
+        && state.discoveredInputs == null
+        && skyframeActionExecutor.mandatoryInputsMatch(action, state.allInputs.mandatoryInputsDigest)) {
+      if (!state.preparedInputDiscovery) {
+        action.prepareInputDiscovery();
+        state.preparedInputDiscovery = true;
+      }
+      try (SilentCloseable c =
+          Profiler.instance().profile(ProfilerTask.DISCOVER_INPUTS, "discoverInputs")) {
+        try (var unused = state.skyframeInputMetadataProvider.withSkyframeAllowed(env)) {
+          state.discoveredInputs =
+              skyframeActionExecutor.discoverInputs(
+                  action,
+                  actionLookupData,
+                  state.compositeInputMetadataProvider,
+                  env,
+                  state.actionFileSystem);
+        }
+      }
+      if (env.valuesMissing()) {
+        return null;
+      }
+      addDiscoveredInputs(state, env, action);
+      if (env.valuesMissing()) {
+        return null;
+      }
+    }
+
     // We only need to check the action cache if we haven't done it on a previous run.
     if (!state.hasCheckedActionCache()) {
       state.token =
@@ -711,7 +1065,13 @@ public final class ActionExecutionFunction implements SkyFunction {
               pathResolver,
               actionStartTime,
               state.allInputs.actionCacheInputs,
+              state.allInputs.mandatoryInputsDigest,
               clientEnv);
+    }
+
+    // Handle rebuild query for actions with dynamic inputs
+    if (action.supportsRebuildQuery()) {
+      handleRebuildQuery(action, state);
     }
 
     if (state.token == null) {
@@ -813,8 +1173,24 @@ public final class ActionExecutionFunction implements SkyFunction {
         }
       }
       checkState(!env.valuesMissing(), action);
+      // Compute dynamicInputDigest lazily if not already computed (e.g., cache miss path)
+      if (action.supportsRebuildQuery() && state.dynamicInputDigest == null) {
+        state.dynamicInputDigest =
+            computeDynamicInputDigest(
+                getDynamicInputsForRebuildQuery(
+                    action, state.allInputs.actionCacheDynamicInputs),
+                state);
+      }
       skyframeActionExecutor.updateActionCache(
-          action, inputMetadataProvider, outputMetadataStore, state.token, clientEnv);
+          action,
+          inputMetadataProvider,
+          outputMetadataStore,
+          state.token,
+          clientEnv,
+          skyframeActionExecutor.useSplitMandatoryInputsActionCacheCheck(action)
+              ? state.allInputs.mandatoryInputsDigest
+              : null,
+          state.dynamicInputDigest);
     }
   }
 
@@ -958,29 +1334,16 @@ public final class ActionExecutionFunction implements SkyFunction {
     Predicate<Artifact> isMandatoryInput = makeMandatoryInputPredicate(action);
 
     ActionExecutionFunctionExceptionHandler actionExecutionFunctionExceptionHandler =
-        new ActionExecutionFunctionExceptionHandler(
-            Suppliers.memoize(
-                () -> {
-                  ImmutableSet<Artifact> allInputsSet =
-                      ImmutableSet.<Artifact>builder()
-                          .addAll(allInputs.toList())
-                          .addAll(action.getSchedulingDependencies().toList())
-                          .build();
-                  SetMultimap<SkyKey, Artifact> skyKeyToArtifactSet =
-                      MultimapBuilder.hashKeys().hashSetValues().build();
-                  allInputsSet.forEach(
-                      input -> {
-                        SkyKey key = Artifact.key(input);
-                        if (key != input) {
-                          skyKeyToArtifactSet.put(key, input);
-                        }
-                      });
-                  return skyKeyToArtifactSet;
-                }),
-            inputDepsResult,
+        createActionExecutionFunctionExceptionHandler(
             action,
-            isMandatoryInput,
-            inputDepKeys);
+            inputDepsResult,
+            inputDepKeys,
+            () ->
+                ImmutableSet.<Artifact>builder()
+                    .addAll(allInputs.toList())
+                    .addAll(action.getSchedulingDependencies().toList())
+                    .build(),
+            isMandatoryInput);
     boolean hasMissingInputs =
         actionExecutionFunctionExceptionHandler.accumulateAndMaybeThrowExceptions();
 
@@ -1208,6 +1571,9 @@ public final class ActionExecutionFunction implements SkyFunction {
     boolean actionInputCollectedEventSent = false;
 
     boolean checkedForConsumedArtifactRegistration = false;
+
+    /** Cached dynamicInputDigest computed in handleRebuildQuery, reused in updateActionCache. */
+    @Nullable byte[] dynamicInputDigest = null;
 
     @Nullable // Initialized lazily
     private RetrievalContext retrievalContext = null;
@@ -1542,5 +1908,35 @@ public final class ActionExecutionFunction implements SkyFunction {
             .setMessage(message)
             .setExecution(Execution.newBuilder().setCode(Code.DISCOVERED_INPUT_DOES_NOT_EXIST))
             .build());
+  }
+
+  /**
+   * Creates an ActionExecutionFunctionExceptionHandler with lazy input resolution.
+   *
+   * <p>The {@code allDeps} supplier is memoized to avoid building the input set unless needed.
+   */
+  private ActionExecutionFunctionExceptionHandler createActionExecutionFunctionExceptionHandler(
+      Action action,
+      SkyframeLookupResult inputDepsResult,
+      ImmutableSet<SkyKey> inputDepKeys,
+      Supplier<Iterable<Artifact>> allDeps,
+      Predicate<Artifact> isMandatoryInput) {
+    return new ActionExecutionFunctionExceptionHandler(
+        Suppliers.memoize(
+            () -> {
+              SetMultimap<SkyKey, Artifact> skyKeyToArtifactSet =
+                  MultimapBuilder.hashKeys().hashSetValues().build();
+              for (Artifact input : allDeps.get()) {
+                SkyKey key = Artifact.key(input);
+                if (key != input) {
+                  skyKeyToArtifactSet.put(key, input);
+                }
+              }
+              return skyKeyToArtifactSet;
+            }),
+        inputDepsResult,
+        action,
+        isMandatoryInput,
+        inputDepKeys);
   }
 }

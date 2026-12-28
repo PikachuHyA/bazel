@@ -657,6 +657,7 @@ public class CcStarlarkInternal implements StarlarkValue {
         @Param(name = "module_files", positional = false, named = true, defaultValue = "None"),
         @Param(name = "modmap_file", positional = false, named = true, defaultValue = "None"),
         @Param(name = "modmap_input_file", positional = false, named = true, defaultValue = "None"),
+        @Param(name = "snapshot_file", positional = false, named = true, defaultValue = "None"),
         @Param(name = "additional_outputs", positional = false, named = true, defaultValue = "[]"),
         @Param(
             name = "needs_include_validation",
@@ -692,6 +693,7 @@ public class CcStarlarkInternal implements StarlarkValue {
       Object moduleFiles,
       Object modmapFile,
       Object modmapInputFile,
+      Object snapshotFile,
       Sequence<?> additionalOutputs,
       boolean needsIncludeValidation,
       String toolchainType)
@@ -743,6 +745,7 @@ public class CcStarlarkInternal implements StarlarkValue {
     builder.setModuleFiles(Depset.noneableCast(moduleFiles, Artifact.class, "module_files"));
     builder.setModmapFile(nullIfNone(modmapFile, Artifact.class));
     builder.setModmapInputFile(nullIfNone(modmapInputFile, Artifact.class));
+    builder.setSnapshotFile(nullIfNone(snapshotFile, Artifact.class));
     builder.setAdditionalOutputs(
         Sequence.cast(additionalOutputs, Artifact.class, "additional_outputs").getImmutableList());
     try {

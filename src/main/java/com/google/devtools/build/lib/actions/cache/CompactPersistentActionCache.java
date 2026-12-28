@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Interner;
 import com.google.common.collect.Maps;
+import com.google.common.io.BaseEncoding;
 import com.google.common.flogger.GoogleLogger;
 import com.google.devtools.build.lib.actions.FileArtifactValue;
 import com.google.devtools.build.lib.actions.cache.ActionCache.Entry.SerializableTreeArtifactValue;
@@ -76,7 +77,7 @@ public class CompactPersistentActionCache implements ActionCache {
   private static final int VALIDATION_KEY = -10;
 
   // Padded with 900 to distinguish the Bazel 9.x release line from future versions at HEAD.
-  private static final int VERSION = 90024;
+  private static final int VERSION = 90026;
 
   /**
    * A timestamp, represented as the number of minutes since the Unix epoch.
@@ -853,12 +854,26 @@ public class CompactPersistentActionCache implements ActionCache {
   private byte[] encode(ActionCache.Entry entry) throws IOException {
     Preconditions.checkState(!entry.isCorrupted());
 
+    @Nullable ImmutableList<String> dynamicInputPaths = entry.getDynamicInputPaths();
+    @Nullable ImmutableList<String> dynamicInputDigests = entry.getDynamicInputDigests();
     int maxDiscoveredInputsSize = 1; // presence marker
     if (entry.discoversInputs()) {
       maxDiscoveredInputsSize +=
-          VarInt.MAX_VARINT_SIZE // length
+          1 // mandatory inputs digest presence marker
+              + (entry.getMandatoryInputsDigest() != null ? 1 + DigestUtils.ESTIMATED_SIZE : 0)
+              + 1 // dynamic input digest presence marker
+              + (entry.getDynamicInputDigest() != null ? 1 + DigestUtils.ESTIMATED_SIZE : 0)
+              + VarInt.MAX_VARINT_SIZE // length
               + (VarInt.MAX_VARINT_SIZE // execPath
                   * entry.getDiscoveredInputPaths().size());
+      maxDiscoveredInputsSize +=
+          VarInt.MAX_VARINT_SIZE // length
+              + (VarInt.MAX_VARINT_SIZE // execPath
+                  * (dynamicInputPaths == null ? 0 : dynamicInputPaths.size()));
+      maxDiscoveredInputsSize +=
+          VarInt.MAX_VARINT_SIZE // dynamic input digest count
+              + (2 * VarInt.MAX_VARINT_SIZE)
+                  * (dynamicInputDigests == null ? 0 : dynamicInputDigests.size());
     }
 
     int maxOutputMetadataSize = 1; // presence marker
@@ -907,10 +922,42 @@ public class CompactPersistentActionCache implements ActionCache {
 
     VarInt.putVarInt(entry.discoversInputs() ? 1 : 0, sink);
     if (entry.discoversInputs()) {
+      if (entry.getMandatoryInputsDigest() != null) {
+        VarInt.putVarInt(1, sink);
+        MetadataDigestUtils.write(entry.getMandatoryInputsDigest(), sink);
+      } else {
+        VarInt.putVarInt(0, sink);
+      }
+      if (entry.getDynamicInputDigest() != null) {
+        VarInt.putVarInt(1, sink);
+        MetadataDigestUtils.write(entry.getDynamicInputDigest(), sink);
+      } else {
+        VarInt.putVarInt(0, sink);
+      }
       ImmutableList<String> discoveredInputPaths = entry.getDiscoveredInputPaths();
       VarInt.putVarInt(discoveredInputPaths.size(), sink);
       for (String discoveredInputPath : discoveredInputPaths) {
         VarInt.putVarInt(indexer.getOrCreateIndex(discoveredInputPath), sink);
+      }
+      int dynamicInputPathCount = dynamicInputPaths == null ? 0 : dynamicInputPaths.size();
+      VarInt.putVarInt(dynamicInputPathCount, sink);
+      if (dynamicInputPaths != null) {
+        for (String dynamicInputPath : dynamicInputPaths) {
+          VarInt.putVarInt(indexer.getOrCreateIndex(dynamicInputPath), sink);
+        }
+      }
+      int dynamicInputDigestCount =
+          dynamicInputDigests == null ? 0 : dynamicInputDigests.size();
+      VarInt.putVarInt(dynamicInputDigestCount, sink);
+      if (dynamicInputDigests != null) {
+        for (String dynamicInputDigestHex : dynamicInputDigests) {
+          byte[] digestBytes =
+              dynamicInputDigestHex.isEmpty()
+                  ? new byte[0]
+                  : BaseEncoding.base16().lowerCase().decode(dynamicInputDigestHex);
+          VarInt.putVarInt(digestBytes.length, sink);
+          sink.write(digestBytes);
+        }
       }
     }
 
@@ -983,11 +1030,38 @@ public class CompactPersistentActionCache implements ActionCache {
       byte[] digest = MetadataDigestUtils.read(source);
 
       ImmutableList<String> discoveredInputPaths = null;
+      ImmutableList<String> dynamicInputPaths = null;
+      ImmutableList<String> dynamicInputDigests = null;
+      byte[] mandatoryInputsDigest = null;
+      byte[] dynamicInputDigest = null;
       int discoveredInputsPresenceMarker = VarInt.getVarInt(source);
       if (discoveredInputsPresenceMarker != 0) {
         if (discoveredInputsPresenceMarker != 1) {
           throw new IOException(
               "Invalid presence marker for discovered inputs: " + discoveredInputsPresenceMarker);
+        }
+        int mandatoryDigestPresenceMarker = VarInt.getVarInt(source);
+        if (mandatoryDigestPresenceMarker != 0) {
+          if (mandatoryDigestPresenceMarker != 1) {
+            throw new IOException(
+                "Invalid presence marker for mandatory inputs digest: "
+                    + mandatoryDigestPresenceMarker);
+          }
+          mandatoryInputsDigest = MetadataDigestUtils.read(source);
+          if (mandatoryInputsDigest.length != digest.length) {
+            throw new IOException("Corrupted mandatory inputs digest");
+          }
+        }
+        int dynamicDigestPresenceMarker = VarInt.getVarInt(source);
+        if (dynamicDigestPresenceMarker != 0) {
+          if (dynamicDigestPresenceMarker != 1) {
+            throw new IOException(
+                "Invalid presence marker for dynamic input digest: " + dynamicDigestPresenceMarker);
+          }
+          dynamicInputDigest = MetadataDigestUtils.read(source);
+          if (dynamicInputDigest.length != digest.length) {
+            throw new IOException("Corrupted dynamic input digest");
+          }
         }
         int numDiscoveredInputs = VarInt.getVarInt(source);
         if (numDiscoveredInputs < 0) {
@@ -1001,6 +1075,47 @@ public class CompactPersistentActionCache implements ActionCache {
           builder.add(filename);
         }
         discoveredInputPaths = builder.build();
+
+        int numDynamicInputPaths = VarInt.getVarInt(source);
+        if (numDynamicInputPaths < 0) {
+          throw new IOException("Invalid dynamic input count: " + numDynamicInputPaths);
+        }
+        ImmutableList.Builder<String> dynamicInputPathsBuilder =
+            ImmutableList.builderWithExpectedSize(numDynamicInputPaths);
+        for (int i = 0; i < numDynamicInputPaths; i++) {
+          int id = VarInt.getVarInt(source);
+          dynamicInputPathsBuilder.add(getStringForIndex(indexer, id));
+        }
+        dynamicInputPaths = dynamicInputPathsBuilder.build();
+
+        int numDynamicInputDigests = VarInt.getVarInt(source);
+        if (numDynamicInputDigests < 0) {
+          throw new IOException("Invalid dynamic input digest count: " + numDynamicInputDigests);
+        }
+        if (numDynamicInputDigests != numDynamicInputPaths) {
+          throw new IOException(
+              "Dynamic input digest count does not match path count: "
+                  + numDynamicInputDigests
+                  + " != "
+                  + numDynamicInputPaths);
+        }
+        ImmutableList.Builder<String> dynamicInputDigestsBuilder =
+            ImmutableList.builderWithExpectedSize(numDynamicInputDigests);
+        for (int i = 0; i < numDynamicInputDigests; i++) {
+          int digestSize = VarInt.getVarInt(source);
+          if (digestSize < 0) {
+            throw new IOException("Invalid dynamic input digest size: " + digestSize);
+          }
+          if (digestSize == 0) {
+            dynamicInputDigestsBuilder.add("");
+          } else {
+            byte[] digestBytes = new byte[digestSize];
+            source.get(digestBytes);
+            dynamicInputDigestsBuilder.add(
+                BaseEncoding.base16().lowerCase().encode(digestBytes));
+          }
+        }
+        dynamicInputDigests = dynamicInputDigestsBuilder.build();
       }
 
       int outputMetadataPresenceMarker = VarInt.getVarInt(source);
@@ -1010,7 +1125,11 @@ public class CompactPersistentActionCache implements ActionCache {
         }
         return new ActionCache.Entry(
             digest,
+            mandatoryInputsDigest,
+            dynamicInputDigest,
             discoveredInputPaths,
+            dynamicInputPaths,
+            dynamicInputDigests,
             /* outputFileMetadata= */ ImmutableMap.of(),
             /* outputTreeMetadata= */ ImmutableMap.of(),
             /* proxyOutputs= */ ImmutableList.of());
@@ -1090,7 +1209,11 @@ public class CompactPersistentActionCache implements ActionCache {
       }
       return new ActionCache.Entry(
           digest,
+          mandatoryInputsDigest,
+          dynamicInputDigest,
           discoveredInputPaths,
+          dynamicInputPaths,
+          dynamicInputDigests,
           outputFiles.buildOrThrow(),
           outputTrees.buildOrThrow(),
           proxyArtifacts.build());
